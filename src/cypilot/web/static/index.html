@@ -58,7 +58,7 @@
 <p class="banner" x-show="busy" x-text="busy"></p>
 
 <!-- Node choice for the views about one node -->
-<div class="nodebar" x-show="status?.connected && ['registers', 'control', 'plots', 'sim'].includes(view)">
+<div class="nodebar" x-show="status?.connected && ['registers', 'control', 'commission', 'plots', 'sim'].includes(view)">
   <label>Node
     <select id="node-select" @change="selectNode($event.target.value)">
       <template x-for="n in nodes" :key="n.node_id">
@@ -265,17 +265,40 @@
       </div>
     </template>
   </section>
-  <section class="card" id="startup" x-show="startup.state">
+  <section class="card" x-show="node()?.unimoc">
+    <h2>Commissioning</h2>
+    <p class="hint">The startup aid, the motor identification and the loop tuning of this drive are in the
+      <button class="small" id="to-commission" @click="show('commission')">Commissioning</button> view.</p>
+  </section>
+</main>
+
+<!-- ───────────── Commissioning ───────────── -->
+<main x-show="view === 'commission'">
+  <p class="hint" x-show="node() && !node().unimoc">Not a UNIMOC drive: no commissioning.</p>
+  <nav class="steps" x-show="node()?.unimoc">
+    <template x-for="(s, i) in commissionSteps" :key="s.id">
+      <button :class="{active: commission.tab === s.id}" :data-step="s.id" @click="showStep(s.id)">
+        <span class="num" x-text="i + 1"></span> <span x-text="s.label"></span>
+        <span class="chip warn" x-show="stepRunning(s.id)">running</span>
+      </button>
+    </template>
+  </nav>
+
+  <!-- 1: startup aid -->
+  <div class="split" x-show="node()?.unimoc && commission.tab === 'startup'">
+  <section class="card" id="startup">
     <h2>Startup aid</h2>
     <p class="hint">Hardware bring-up of a new board: phase 1 without the motor, then phase 2 with it. The drive applies the
       calibration at DONE; store it with the Store command. The aid owns the outputs while it runs: STOP ALL, E-STOP and a
       lost control lease abort it.</p>
+    <p class="hint" x-show="!startup.state && startup.error" x-text="startup.error"></p>
     <template x-if="startup.state">
       <div>
         <p><strong id="startup-step" x-text="startup.state.step_name"></strong>
           <span class="chip" id="startup-state" :class="startup.state.running ? 'warn' : (['failed', 'aborted'].includes(startup.state.state) ? 'bad' : '')"
                 x-text="startup.state.state + (startup.state.measuring ? ` ${startup.state.progress} %` : '')"></span></p>
         <p id="startup-prompt" x-text="startup.state.prompt"></p>
+        <p class="hint" x-show="startup.state.other">The drive runs the motor identification: one procedure at a time.</p>
         <div class="form" x-show="startup.state.reading">
           <label x-show="startup.state.reading === 'vdc'">DC-link voltage (multimeter) [V]
             <input id="startup-vdc" type="number" min="0" step="any" x-model="startup.vdc"></label>
@@ -283,7 +306,7 @@
             <input id="startup-current" type="number" min="0" step="any" x-model="startup.current"></label>
         </div>
         <div class="row">
-          <button id="startup-start" @click="startupAction('start')" :disabled="!isOperator() || startup.state.running || engaged()">Start</button>
+          <button id="startup-start" @click="startupAction('start')" :disabled="!isOperator() || startup.state.running || startup.state.other || engaged()">Start</button>
           <button id="startup-next" class="primary" @click="startupAction('next')" :disabled="!isOperator() || !startup.state.running || startup.state.measuring"
                   x-text="startup.state.phase_2_next ? 'Motor connected: continue' : 'Next step'"></button>
           <button id="startup-abort" @click="startupAction('abort')" :disabled="!startup.state.running">Abort</button>
@@ -303,6 +326,187 @@
       </div>
     </template>
   </section>
+    <section class="card">
+      <h2>Order of the commissioning</h2>
+      <ol class="hint">
+        <li><strong>Startup aid</strong>: a new board, first without the motor: current and DC-link sense, gate driver,
+          then with the motor: ADC trigger and current gain. Store the calibration.</li>
+        <li><strong>Motor identification</strong>: the motor data (R, L, psi, Hall offset, pole pairs) measured by the
+          drive; review and apply them, then store.</li>
+        <li><strong>Controller</strong>: the gains of the current, speed and position loops from the motor data, and a step
+          test of each loop on the enabled drive.</li>
+      </ol>
+      <p class="hint">The drive runs one procedure at a time, never while enabled. STOP ALL, E-STOP and a lost control lease
+        abort a running procedure; Abort works for everybody.</p>
+    </section>
+  </div>
+
+  <!-- 2: motor identification -->
+  <div class="split" x-show="node()?.unimoc && commission.tab === 'identify'">
+    <section class="card" id="identification">
+      <h2>Motor identification</h2>
+      <p class="hint" x-show="!ident.state" x-text="ident.error || 'loading ...'"></p>
+      <template x-if="ident.state">
+        <div>
+          <p><strong id="ident-step" x-text="identStepText()"></strong>
+            <span class="chip" id="ident-state" :class="identChip()"
+                  x-text="ident.state.state + (ident.state.measuring ? ` ${ident.state.progress} %` : '')"></span></p>
+          <progress class="bar" max="100" :value="ident.state.progress" x-show="ident.state.measuring"></progress>
+          <p id="ident-prompt" x-text="ident.state.prompt"></p>
+          <p class="hint" x-show="ident.state.other">The drive runs the startup aid: one procedure at a time.</p>
+
+          <div class="callout" x-show="ident.state.needs_shaft_free" id="ident-shaft">
+            <strong>The motor will turn.</strong> M5 and M4 turn it slowly, M3 spins it up to a quarter of the DC link.
+            Remove the load, mark the shaft for M4, keep the area clear.
+            <div class="row"><button class="primary" id="ident-shaft-free" @click="identAction('continue')" :disabled="!isOperator()">
+              The shaft turns freely: continue</button></div>
+          </div>
+
+          <h3>Measurements</h3>
+          <table class="compact" id="ident-measurements">
+            <template x-for="(label, name) in ident.state.measurements" :key="name">
+              <tr>
+                <td><label class="inline"><input type="checkbox" :value="name" x-model="ident.pick" :disabled="ident.state.running">
+                  <span class="code" x-text="name"></span></label></td>
+                <td><span x-text="label"></span>
+                  <span class="tag" x-show="ident.state.rotating.includes(name)">turns the motor</span></td>
+                <td :data-measured="name" x-text="identMark(name)"></td>
+              </tr>
+            </template>
+          </table>
+          <p class="hint">The drive runs them in this order with up to half of <span class="mono">unimoc.motor.limits.i_max</span>
+            (<span x-text="ident.state.current_limit ?? '?'"></span> A) and <span x-text="ident.state.pole_pairs ?? '?'"></span>
+            pole pairs. A new run clears the results of the last one: apply them first.</p>
+          <div class="row">
+            <button id="ident-start" class="primary" @click="identAction('start')"
+                    :disabled="!isOperator() || ident.state.running || ident.state.other || engaged() || !ident.pick.length">Start</button>
+            <button id="ident-abort" @click="identAction('abort')" :disabled="!ident.state.running">Abort</button>
+          </div>
+          <p class="hint" x-show="!isOperator()">Take control to run the identification. Abort works for everybody.</p>
+          <p class="hint" x-show="engaged()">Disable the drive first: the identification releases the outputs itself.</p>
+
+          <div class="callout" id="ident-turn" x-show="identTurnCheck()">
+            <strong>Pole pairs (M4):</strong> the field turned <span x-text="identResult('turn_pole_pairs')"></span>
+            electrical revolutions. Did the shaft turn exactly once and stop at its mark?
+            <div class="row">
+              <button id="ident-turn-yes" @click="ident.turnChecked = true">Yes, exactly once</button>
+              <label class="inline">No, the motor has <input id="ident-pole-pairs" class="narrow" type="number" min="1" max="255" step="1" x-model="ident.polePairs"> pole pairs</label>
+              <button id="ident-turn-repeat" @click="identRepeatTurn()" :disabled="!isOperator() || !ident.polePairs">Set and turn again</button>
+            </div>
+          </div>
+        </div>
+      </template>
+    </section>
+    <section class="card" id="ident-results">
+      <h2>Results</h2>
+      <p class="hint" x-show="!identRows().length">No results yet: run a measurement. The values are the drive's registers
+        <span class="mono">unimoc.identify.result.*</span>.</p>
+      <template x-if="identRows().length">
+        <div>
+          <table class="compact">
+            <tr class="head"><td></td><td>Result</td><td>Measured</td><td>Setting now</td><td>Change</td><td>Check</td></tr>
+            <template x-for="row in identRows()" :key="row.name">
+              <tr :data-result="row.name">
+                <td><input type="checkbox" :value="row.name" x-model="ident.approve" x-show="row.applicable"></td>
+                <td><span x-text="row.label"></span> <span class="tag" x-text="row.measurement"></span>
+                  <div class="help mono" x-text="row.setting ?? 'check value'"></div></td>
+                <td class="code" x-text="fmtQty(row.value, row.unit)"></td>
+                <td class="code" x-text="row.present === null ? '' : fmtQty(row.present, row.unit)"></td>
+                <td class="code" x-text="row.change === null ? '' : `${(row.change * 100).toFixed(1)} %`"></td>
+                <td :class="{bad: row.check === false}" x-text="row.check === null ? (row.note || '') : (row.check ? 'ok' : row.note)"></td>
+              </tr>
+            </template>
+          </table>
+          <div class="row">
+            <label class="inline" x-show="ident.approve.includes('hall_offset')"><input type="checkbox" x-model="ident.enableHall"> switch the Hall fusion on</label>
+            <label class="inline"><input type="checkbox" x-model="ident.store"> store afterwards</label>
+            <button id="ident-apply" class="primary" @click="identApply()" :disabled="!isOperator() || !ident.approve.length || ident.state?.running">
+              Apply the approved values</button>
+          </div>
+          <p class="hint">Only values whose check holds can be approved. Motor settings take effect once the drive is disabled;
+            Store keeps them after a restart. Then design the loops (step 3).</p>
+        </div>
+      </template>
+    </section>
+  </div>
+
+  <!-- 3: controller -->
+  <div class="split" x-show="node()?.unimoc && commission.tab === 'controller'">
+    <section class="card" id="tuning">
+      <h2>Loop design</h2>
+      <p class="hint" x-show="!tune.state" x-text="tune.error || 'loading ...'"></p>
+      <template x-if="tune.state">
+        <div>
+          <dl class="info small" id="tune-motor">
+            <template x-for="[label, name, unit] in tuneMotorRows()" :key="name">
+              <div class="pair"><dt x-text="label"></dt><dd class="code" x-text="fmtQty(tune.state.values[name], unit)"></dd></div>
+            </template>
+          </dl>
+          <div class="form fit">
+            <label>Current bandwidth [rad/s] <input id="tune-current" type="number" min="0" step="any" x-model="tune.bw.current"
+              :placeholder="tune.state.bandwidths.current ? `now ${+tune.state.bandwidths.current.toPrecision(3)}` : 'unknown'"></label>
+            <label>Speed bandwidth [rad/s] <input id="tune-speed" type="number" min="0" step="any" x-model="tune.bw.speed"
+              :placeholder="tune.state.bandwidths.speed ? `now ${+tune.state.bandwidths.speed.toPrecision(3)}` : 'unknown'"></label>
+            <label>Position bandwidth [rad/s] <input id="tune-position" type="number" min="0" step="any" x-model="tune.bw.position"
+              :placeholder="tune.state.bandwidths.position ? `now ${+tune.state.bandwidths.position.toPrecision(3)}` : 'unknown'"></label>
+            <label>&nbsp;<button id="tune-design" @click="tuneDesign()">Design</button></label>
+          </div>
+          <p class="hint">Now: <span x-text="bwText(tune.state.bandwidths)"></span>. Enter the bandwidth of each loop to design:
+            current PI kp = L w, ki = R w; speed kp = J w, ki = w/4; position kp = w. Keep each outer loop well below the inner one.</p>
+          <template x-if="tune.design">
+            <div id="tune-proposal">
+              <table class="compact">
+                <tr class="head"><td>Gain</td><td>Now</td><td>Designed</td></tr>
+                <template x-for="(value, name) in tune.design.gains" :key="name">
+                  <tr><td class="mono" x-text="name"></td><td class="code" x-text="fmtQty(tune.design.present[name])"></td>
+                    <td><input class="narrow mono" type="number" step="any" x-model.number="tune.design.gains[name]"></td></tr>
+                </template>
+              </table>
+              <template x-for="w in tune.design.warnings" :key="w"><p class="hint bad" x-text="w"></p></template>
+              <div class="row">
+                <label class="inline"><input type="checkbox" x-model="tune.store"> store afterwards (only while disabled)</label>
+                <button id="tune-write" class="primary" @click="tuneWrite()" :disabled="!isOperator()">Write the gains</button>
+              </div>
+              <p class="hint">The loop gains act at once, also while the drive is enabled (live tuning).</p>
+            </div>
+          </template>
+        </div>
+      </template>
+    </section>
+    <section class="card" id="step-test">
+      <h2>Step test</h2>
+      <div class="row">
+        <button id="tune-enable" class="primary" @click="enable()" :disabled="!isOperator() || !target || engaged()">Enable</button>
+        <button id="tune-disable" @click="disable()" :disabled="!isOperator() || !engaged()">Disable</button>
+        <span class="chip" :class="engaged() ? 'on' : ''" x-text="engaged() ? 'enabled' : 'disabled'"></span>
+      </div>
+      <div class="form fit">
+        <label>Loop
+          <select id="step-loop" x-model="tune.step.loop">
+            <option value="current_d">current, d axis [A]</option>
+            <option value="current_q">current, q axis [A]</option>
+            <option value="speed">speed [rad/s]</option>
+          </select></label>
+        <label>Step [A or rad/s] <input id="step-amplitude" type="number" step="any" x-model="tune.step.amplitude"></label>
+        <label>From [A or rad/s] <input id="step-offset" type="number" step="any" x-model="tune.step.offset"></label>
+        <label>&nbsp;<button id="step-run" class="primary" @click="tuneStep()" :disabled="!isOperator() || !engaged() || tune.running">
+          <span x-text="tune.running ? 'measuring ...' : 'Run the step'"></span></button></label>
+      </div>
+      <p class="hint" x-text="stepHint()"></p>
+      <div id="step-plot" class="plot"></div>
+      <template x-if="tune.result">
+        <dl class="info small" id="step-metrics">
+          <dt>Rise time 10-90 %</dt><dd x-text="fmtSeconds(tune.result.metrics.rise_time)"></dd>
+          <dt>Overshoot</dt><dd x-text="`${(tune.result.metrics.overshoot * 100).toFixed(1)} %`"></dd>
+          <dt>Settling time (2 %)</dt><dd x-text="fmtSeconds(tune.result.metrics.settling_time)"></dd>
+          <dt>Final value</dt><dd x-text="`${tune.result.metrics.final.toPrecision(4)} ${tune.result.unit} (target ${tune.result.metrics.target})`"></dd>
+        </dl>
+      </template>
+      <p class="hint" x-show="tune.result?.note" x-text="tune.result?.note"></p>
+      <p class="hint">The step returns to its start afterwards. The previous step stays in the plot (dashed) to compare
+        after a change of the gains.</p>
+    </section>
+  </div>
 </main>
 
 <!-- ───────────── Plots ───────────── -->

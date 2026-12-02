@@ -112,6 +112,26 @@ h3 { margin: 12px 0 4px; font-size: 14px; }
 
 tr.pick { cursor: pointer; }
 
+/* Commissioning: the steps, the operator's confirmations, the progress of a step */
+nav.steps { display: flex; gap: 6px; margin: 0 0 12px; flex-wrap: wrap; }
+nav.steps button { display: inline-flex; align-items: center; gap: 6px; }
+nav.steps button.active { border-color: var(--accent); background: var(--sel); }
+nav.steps .num {
+  display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; font-size: 12px;
+  background: var(--line); color: var(--fg);
+}
+nav.steps button.active .num { background: var(--accent); color: #fff; }
+.callout { border: 1px solid var(--warn); border-left-width: 4px; border-radius: 6px; padding: 8px 10px; margin: 8px 0; }
+progress.bar { width: 100%; height: 6px; accent-color: var(--accent); }
+tr.head td { font-size: 12px; color: var(--muted); }
+td.bad { color: var(--bad); }
+.info .pair { display: contents; }
+ol.hint { padding-left: 18px; }
+.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: nowrap; }
+table.compact td { padding: 3px 6px; font-size: 13px; }
+.form.fit input, .form.fit select, .form.fit button { width: 100%; }
+ol.hint li { margin: 4px 0; }
+
 /* Phone: the views move to a bottom bar; STOP ALL and E-STOP stay at the top. */
 @media (max-width: 720px) {
   .split { grid-template-columns: 1fr; }

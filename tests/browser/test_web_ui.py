@@ -151,7 +151,8 @@ def test_the_pin_login(browser: Any, dsdl: Path) -> None:
 def test_startup_aid_steps_with_the_readings_and_the_motor_confirmation(page: Any) -> None:
     dialogs: list[str] = []
     page.on("dialog", lambda dialog: (dialogs.append(dialog.message), dialog.accept()))
-    view(page, "control")
+    view(page, "commission")
+    page.click("nav.steps button[data-step='startup']")
     page.wait_for_selector("#startup-step:has-text('IDLE')")
     assert page.locator("#startup-start").is_disabled()  # nobody has control
     page.click("text=Take control")
@@ -181,3 +182,67 @@ def test_startup_aid_steps_with_the_readings_and_the_motor_confirmation(page: An
     page.wait_for_selector("#startup-step:has-text('PWM_DISABLE')")
     page.click("#stop-all")  # aborts the aid as well
     page.wait_for_selector("#startup-step:has-text('FAULT')")
+
+
+def test_motor_identification_confirms_the_shaft_reviews_and_applies(page: Any, server: WebServer) -> None:
+    dialogs: list[str] = []
+    page.on("dialog", lambda dialog: (dialogs.append(dialog.message), dialog.accept()))
+    view(page, "commission")
+    page.click("nav.steps button[data-step='identify']")
+    page.wait_for_selector("#ident-step:has-text('IDLE')")
+    assert page.locator("#ident-start").is_disabled()  # nobody has control
+    page.click("text=Take control")
+    page.check("#ident-measurements input[value='M3']")
+    page.click("#ident-start")
+    page.wait_for_selector("#ident-shaft-free", state="visible")
+    assert "M3 turn the motor" in dialogs[-1]
+    page.click("#ident-shaft-free")
+    assert "Is the shaft free" in dialogs[-1]
+    page.wait_for_selector("#ident-step:has-text('DONE')")
+    page.wait_for_selector("tr[data-result='flux_pm']")
+    assert "passed" in page.inner_text("td[data-measured='M3']")
+    # The review: R measured 0.12 against the setting 0.15.
+    row = page.locator("tr[data-result='R']")
+    assert "0.12 Ohm" in row.inner_text() and "-20.0 %" in row.inner_text()
+    page.click("#ident-apply")
+    page.wait_for_selector(".toast:has-text('Applied 6 setting(s) and stored them')")
+    assert server.get(f"/api/nodes/{DRIVE}/registers/unimoc.motor.stator.R")["text"].startswith("0.12")
+
+    # M4: not one turn; the pole pairs corrected and turned again; then confirmed.
+    for name in ("M1", "M2", "M3"):
+        page.uncheck(f"#ident-measurements input[value='{name}']")
+    page.check("#ident-measurements input[value='M4']")
+    page.click("#ident-start")
+    page.click("#ident-shaft-free")
+    page.wait_for_selector("#ident-turn", state="visible")
+    assert "15" in page.inner_text("#ident-turn")
+    page.fill("#ident-pole-pairs", "7")
+    page.click("#ident-turn-repeat")
+    page.click("#ident-shaft-free")
+    page.wait_for_selector("#ident-turn:has-text('turned 7')", state="visible")
+    page.click("#ident-turn-yes")
+    page.wait_for_selector("#ident-turn", state="hidden")
+
+
+def test_controller_design_write_and_step(page: Any) -> None:
+    page.on("dialog", lambda dialog: dialog.accept())
+    view(page, "commission")
+    page.click("nav.steps button[data-step='controller']")
+    page.wait_for_selector("#tune-motor:has-text('0.15 Ohm')")
+    assert page.get_attribute("#tune-current", "placeholder") == "now 2000"
+    page.click("text=Take control")
+    page.fill("#tune-current", "1000")
+    page.click("#tune-design")
+    page.wait_for_selector("#tune-proposal")
+    assert "unimoc.control.current.kp_d" in page.inner_text("#tune-proposal")
+    page.click("#tune-write")
+    page.wait_for_selector(".toast:has-text('Wrote 4 gain(s)')")
+    assert page.locator("#step-run").is_disabled()  # the drive is not enabled
+    page.click("#tune-enable")
+    page.wait_for_selector("#step-run:not([disabled])")
+    page.click("#step-run")
+    page.wait_for_selector("#step-metrics:has-text('Overshoot')")
+    assert page.locator("#step-plot canvas").count() >= 1
+    page.click("#step-run")  # again: the first one stays as the previous step
+    page.wait_for_selector("#step-plot .u-legend:has-text('previous')")
+    page.click("#tune-disable")
