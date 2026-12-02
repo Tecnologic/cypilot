@@ -28,7 +28,8 @@ def test_info_names_the_services_variables_and_buffer(dsdl: Path) -> None:
                 "arm": 123,
                 "read": 124,
             }
-            assert [v["name"] for v in info["variables"]] == ["sine", "cosine", "ramp", "engaged"]
+            names = [v["name"] for v in info["variables"]]
+            assert names[:4] == ["sine", "cosine", "ramp", "engaged"] and "i_d_ref" in names
             assert info["variables"][0]["unit"] == "A"
             assert info["buffer"]["max_frames"] == 1024 and info["buffer"]["tick_period_us"] == 100.0
 

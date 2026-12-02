@@ -62,6 +62,16 @@ class RegisterValue:
             return self.content.hex()
         return ", ".join(_format_scalar(self.kind, item) for item in self.content)
 
+    def number(self) -> float | None:
+        """The first element as a finite number; None for an empty, text or NaN value."""
+        if not isinstance(self.content, list) or not self.content:
+            return None
+        try:
+            value = float(self.content[0])
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) else None
+
     def same_as(self, other: RegisterValue) -> bool:
         """Equal after the rounding of the register type (``real32`` and ``real16``)."""
         if self.kind != other.kind:

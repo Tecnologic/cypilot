@@ -13,11 +13,13 @@ the operator. Only the operator enables drives, sends setpoints, writes
 registers and runs commands that change a node; any client may stop. The
 operator renews its lease over its WebSocket; the renewals feed the
 controller's watchdog, so a phone that loses Wi-Fi, sleeps or closes the tab
-puts the engaged drives to sleep within the lease time. A startup aid the
-operator runs (``cypilot.core.startup``) owns the outputs without readiness,
-so it is aborted instead: when the lease lapses, is released or its client
-leaves, on a disconnect, and on stop all (every UNIMOC drive). Its status
-messages reach the clients as ``startup`` events.
+puts the engaged drives to sleep within the lease time. A commissioning
+procedure the operator runs (the startup aid, ``cypilot.core.startup``, and
+the motor identification, ``cypilot.core.identification``) owns the outputs
+without readiness, so it is aborted instead: when the lease lapses, is
+released or its client leaves, on a disconnect, and on stop all (every UNIMOC
+drive). Their status messages reach the clients as ``startup`` and
+``identification`` events.
 
 Everything runs on the one asyncio loop of the web server.
 """
@@ -37,11 +39,20 @@ from cypilot import __version__
 from cypilot.core.control import ControlError, Controller, DriveTarget, find_target
 from cypilot.core.events import EventHub
 from cypilot.core.homing import HomingState, HomingWatch, start_homing
+from cypilot.core.identification import MotorIdentification
+from cypilot.core.identification import view as identification_view
 from cypilot.core.recording import RunRecording
 from cypilot.core.runs import RunError, RunStore
 from cypilot.core.scope import ScopeClient
 from cypilot.core.session import DEFAULT_LOCAL_NODE_ID, SEVERITY_NAMES, LogRecord, NodeSummary, Session
-from cypilot.core.startup import StartupAid, StartupState, StatusWatch, abort_running
+from cypilot.core.startup import (
+    PROCEDURE_IDENTIFICATION,
+    PROCEDURE_STARTUP_AID,
+    StartupAid,
+    StartupState,
+    StatusWatch,
+    abort_running,
+)
 from cypilot.core.subjects import PublisherManager, SubjectMonitor
 from cypilot.core.transport import make_transport, parse_interface, parse_interfaces
 
@@ -52,7 +63,7 @@ DEFAULT_LEASE = 0.5
 LEASE_LIMITS = (0.3, 1.0)
 SNAPSHOT_PERIOD = 0.25
 STARTUP_WATCH_PERIOD = 0.1
-"""Seconds between two checks of the lease while a startup aid runs."""
+"""Seconds between two checks of the lease while a commissioning procedure runs."""
 LOG_LENGTH = 2000
 DEMO_CHANNEL = "virtual:cypilot-demo"
 
@@ -418,26 +429,34 @@ class BusHub:
     def _on_homing(self, node_id: int, state: HomingState) -> None:
         self.events.emit("homing", node_id=node_id, state=state.name)
 
-    # --- Startup aid ----------------------------------------------------------
+    # --- Commissioning: startup aid and motor identification -----------------
 
     def startup_aid(self, node_id: int) -> StartupAid:
         """The startup aid of a drive on the hub's status subscription; close it when done."""
         session = self.require_session()
         return StartupAid(session.node, node_id, watch=self.startup_status)
 
+    def identification(self, node_id: int) -> MotorIdentification:
+        """The motor identification of a drive on the hub's status subscription; close it when done."""
+        session = self.require_session()
+        return MotorIdentification(session.node, node_id, watch=self.startup_status)
+
     def _on_startup_status(self, node_id: int, state: StartupState) -> None:
+        """One status message for both procedures: each view gets its event."""
         if not state.running:
             self._startup_runs.discard(node_id)
-        self.events.emit("startup", node_id=node_id, state=state.json())
+        if state.procedure == PROCEDURE_IDENTIFICATION:
+            self.events.emit("identification", node_id=node_id, state=identification_view(state).json())
+        self.events.emit("startup", node_id=node_id, state=state.idle_for(PROCEDURE_STARTUP_AID).json())
 
     def startup_started(self, node_id: int) -> None:
-        """The operator started the startup aid of a drive: it is aborted when the lease ends."""
+        """The operator started a commissioning procedure of a drive: it is aborted when the lease ends."""
         self._startup_runs.add(node_id)
         if self._startup_watch is None or self._startup_watch.done():
             self._startup_watch = asyncio.get_running_loop().create_task(self._watch_startup())
 
     async def abort_startup(self, reason: str, node_ids: list[int]) -> list[int]:
-        """Aborts the startup aid where it runs on ``node_ids``; the nodes it stopped.
+        """Aborts the commissioning procedure (startup aid, identification) where it runs; the nodes stopped.
 
         ABORT goes to every node (a no-op where nothing runs, and a run started
         by another tool is unknown here); the nodes it stopped are those whose
@@ -453,7 +472,7 @@ class BusHub:
         ]
         self._startup_runs.difference_update(node_ids)
         if stopped:
-            _logger.warning("%s: startup aid aborted on %s", reason, stopped)
+            _logger.warning("%s: commissioning aborted on %s", reason, stopped)
             self.events.emit("startup", reason=reason, nodes=stopped)
         return stopped
 

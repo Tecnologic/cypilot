@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from demo_bus import DEVICE_ID, wait_for
 
 from cypilot.core.hub import BusHub
@@ -122,11 +123,11 @@ def test_enable_lease_lapse_and_stops(dsdl: Path) -> None:
                 await client.post("/api/control/take", headers=OPERATOR)
                 state = (await client.post(f"/api/nodes/{DEVICE_ID}/enable", headers=OPERATOR)).json()
                 assert state["engaged"] == [DEVICE_ID] and await engaged(client)
-                setpoint = {"mode": "speed", "values": [1.0]}
+                setpoint = {"mode": "position", "values": [1.0]}
                 response = await client.post(
                     f"/api/nodes/{DEVICE_ID}/setpoint", json=setpoint, headers=OPERATOR
                 )
-                assert response.status_code == 400  # the demo device has no setpoint subscriptions
+                assert response.status_code == 400  # the demo device has no position subscription
             # The renewals stop: the lease lapses and the drive goes to sleep.
             await wait_for(lambda: hub.control_state() == {"operator": None, "engaged": []}, timeout=3.0)
             await wait_for_async(lambda: not_engaged(client))
@@ -330,7 +331,11 @@ def test_the_drive_target(dsdl: Path) -> None:
     async def body() -> None:
         async with web() as (_, client):
             target = (await client.get(f"/api/nodes/{DEVICE_ID}/target")).json()
-            assert target == {"node_id": DEVICE_ID, "readiness": 106, "setpoints": {}, "homing": 204}
+            setpoints = {
+                "current": {"subject": 107, "components": 2},
+                "speed": {"subject": 101, "components": 1},
+            }
+            assert target == {"node_id": DEVICE_ID, "readiness": 106, "setpoints": setpoints, "homing": 204}
 
     run(body())
 
@@ -454,3 +459,114 @@ async def _state_is(client: httpx.AsyncClient, name: str) -> bool:
 
 async def _not(awaitable: Any) -> bool:
     return not await awaitable
+
+
+async def _identification(client: httpx.AsyncClient) -> dict[str, Any]:
+    response = await client.get(f"/api/nodes/{DEVICE_ID}/identification")
+    assert response.status_code == 200, response.text
+    return dict(response.json())
+
+
+def test_the_identification_needs_the_operator_the_free_shaft_and_a_review(dsdl: Path) -> None:
+    async def body() -> None:
+        async with web(lease_time=0.5) as (hub, client):
+            url = f"/api/nodes/{DEVICE_ID}/identification"
+            state = await _identification(client)
+            assert state["step_name"] == "IDLE" and list(state["measurements"]) == [
+                "M1",
+                "M2",
+                "M5",
+                "M4",
+                "M3",
+            ]
+            assert state["pole_pairs"] == 15 and all(row["value"] is None for row in state["results"])
+            start = {"action": "start", "measurements": ["M1", "M2", "M3"]}
+            assert (await client.post(url, json=start, headers=VIEWER)).status_code == 403
+
+            async with renewing(hub, "operator"):
+                await client.post("/api/control/take", headers=OPERATOR)
+                async with hub.events.listen() as events:
+                    state = (await client.post(url, json=start, headers=OPERATOR)).json()
+                    assert state["running"] and state["measurement"] == "M1"
+                    # The startup aid sees the identification run.
+                    aid = (await client.get(f"/api/nodes/{DEVICE_ID}/startup")).json()
+                    assert aid["other"] == "identification" and not aid["running"]
+                    await wait_for_async(lambda: _check(client, lambda s: s["needs_shaft_free"]), timeout=3.0)
+                    seen = [events.get_nowait() for _ in range(events.qsize())]
+                assert any(e["kind"] == "identification" and e["state"]["measurement"] == "M2" for e in seen)
+                # The rotation needs the explicit confirmation.
+                refused = await client.post(url, json={"action": "continue"}, headers=OPERATOR)
+                assert refused.status_code == 400 and "shaft" in refused.json()["detail"]
+                confirm = {"action": "continue", "shaft_free": True}
+                assert (await client.post(url, json=confirm, headers=OPERATOR)).status_code == 200
+                await wait_for_async(lambda: _check(client, lambda s: s["step_name"] == "DONE"), timeout=3.0)
+
+                state = await _identification(client)
+                rows = {row["name"]: row for row in state["results"]}
+                assert rows["flux_pm"]["applicable"] and rows["flux_pm"]["present"] == pytest.approx(0.023)
+                assert rows["hall_offset"]["value"] is None  # M5 did not run
+                apply = {"action": "apply", "names": ["R", "L_d", "L_q", "L", "flux_pm"], "store": True}
+                assert (await client.post(url, json=apply, headers=VIEWER)).status_code == 403
+                applied = (await client.post(url, json=apply, headers=OPERATOR)).json()
+                assert applied["applied"]["unimoc.motor.pmsm.L_q"] == pytest.approx(3.6e-4)
+                assert applied["stored"] and hub._devices[0].store_count == 1
+                missing = await client.post(
+                    url, json={"action": "apply", "names": ["hall_offset"]}, headers=OPERATOR
+                )
+                assert missing.status_code == 400 and "not measured" in missing.json()["detail"]
+
+                # The pole pairs after a wrong M4 turn.
+                fixed = {"action": "pole-pairs", "pole_pairs": 14}
+                assert (await client.post(url, json=fixed, headers=OPERATOR)).json()["pole_pairs"] == 14
+
+                # Stop all aborts it, like the startup aid; the abort is open to every client.
+                await client.post(url, json={"action": "start", "measurements": ["M4"]}, headers=OPERATOR)
+                assert DEVICE_ID in (await client.post("/api/stop", headers=VIEWER)).json()["stopped"]
+                await wait_for_async(lambda: _check(client, lambda s: s["step_name"] == "FAULT"), timeout=3.0)
+                await client.post(url, json={"action": "start"}, headers=OPERATOR)
+                assert (await client.post(url, json={"action": "abort"}, headers=VIEWER)).json()[
+                    "step_name"
+                ] == "FAULT"
+                await client.post(url, json={"action": "start", "measurements": ["M3"]}, headers=OPERATOR)
+            # The lease lapses: the run is aborted.
+            await wait_for_async(lambda: _check(client, lambda s: not s["running"]), timeout=3.0)
+
+    run(body())
+
+
+async def _check(client: httpx.AsyncClient, predicate: Any) -> bool:
+    return bool(predicate(await _identification(client)))
+
+
+def test_tuning_designs_writes_and_measures_a_step(dsdl: Path) -> None:
+    async def body() -> None:
+        async with web(lease_time=0.5) as (hub, client):
+            url = f"/api/nodes/{DEVICE_ID}/tuning"
+            state = (await client.get(url)).json()
+            assert state["values"]["unimoc.control.speed.kp"] == pytest.approx(0.3)
+            assert state["bandwidths"]["current"] == pytest.approx(2000.0)
+            proposal = (await client.post(f"{url}/design", json={"current": 1000.0, "speed": 400.0})).json()
+            assert proposal["gains"]["unimoc.control.current.kp_d"] == pytest.approx(0.35)
+            assert proposal["present"]["unimoc.control.current.kp_d"] == pytest.approx(0.7)
+            assert any("tenth" in warning for warning in proposal["warnings"])
+            gains = {"unimoc.control.current.kp_d": 0.62, "unimoc.control.current.ki_d": 240.0}
+            assert (await client.put(url, json={"gains": gains}, headers=VIEWER)).status_code == 403
+            step = {"loop": "current_d", "amplitude": 2.0}
+
+            async with renewing(hub, "operator"):
+                await client.post("/api/control/take", headers=OPERATOR)
+                written = (await client.put(url, json={"gains": gains}, headers=OPERATOR)).json()
+                assert written["written"]["unimoc.control.current.ki_d"] == pytest.approx(240.0)
+                refused = await client.post(f"{url}/step", json=step, headers=OPERATOR)
+                assert refused.status_code == 400 and "enable it first" in refused.json()["detail"]
+                await client.post(f"/api/nodes/{DEVICE_ID}/enable", headers=OPERATOR)
+                assert (await client.post(f"{url}/step", json=step, headers=VIEWER)).status_code == 403
+                result = (await client.post(f"{url}/step", json=step, headers=OPERATOR)).json()
+                assert result["unit"] == "A" and len(result["t"]) == len(result["response"])
+                assert abs(result["metrics"]["error"]) < 0.1 and result["metrics"]["overshoot"] < 0.05
+                bad = await client.post(
+                    f"{url}/step", json={"loop": "torque", "amplitude": 1}, headers=OPERATOR
+                )
+                assert bad.status_code == 400
+
+    run(body())

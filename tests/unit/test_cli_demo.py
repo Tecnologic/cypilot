@@ -169,3 +169,52 @@ def test_stop_aborts_a_running_startup_aid(channel: str, capsys: pytest.CaptureF
     assert code == 0 and json.loads(out)["startup_abort_sent_to"] == [DEVICE_ID], out
     code, out = ctl(capsys, "-i", channel, "--json", "startup", str(DEVICE_ID))
     assert json.loads(out)["step_name"] == "FAULT" and json.loads(out)["state"] == "aborted"
+
+
+def test_identify_run_confirms_the_shaft_checks_the_turn_and_applies(
+    channel: str, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    node = str(DEVICE_ID)
+    asked = scripted(monkeypatch, ["yes", "yes"])  # the free shaft; one turn
+    code, out = ctl(capsys, "-i", channel, "--json", "identify", node, "run", "-m", "M1,M4")
+    result = json.loads(out)
+    assert code == 0, out
+    assert result["step_name"] == "DONE" and result["passed"]["M4"] and result["passed"]["M1"]
+    assert any("shaft turns freely" in prompt for prompt in asked)
+    assert any("M4 turned 15 pole pairs" in prompt for prompt in asked)
+    rows = {row["name"]: row for row in result["results"]}
+    assert rows["R"]["value"] == pytest.approx(0.12) and rows["R"]["applicable"]
+    capsys.readouterr()
+    code = cli.main(["-i", channel, "identify", node, "apply", "--results", "all", "--store"])
+    printed = capsys.readouterr()
+    assert code == 0 and "unimoc.motor.stator.R = 0.12" in printed.out, printed
+
+    # Not one turn: the operator enters the pole pairs and turns again. (Other node-IDs than the
+    # CLI's before: transfer-IDs that start over would be dropped as duplicates of the store.)
+    asked = scripted(monkeypatch, ["yes", "no", "7", "yes", "yes", "yes"])
+    code, out = ctl(
+        capsys, "-i", channel, "--local-node-id", "100", "--json", "identify", node, "run", "-m", "M4"
+    )
+    assert code == 0, out
+    rows = {row["name"]: row for row in json.loads(out)["results"]}
+    assert rows["turn_pole_pairs"]["value"] == 7
+    assert any("clears the other results" in prompt for prompt in asked)
+
+    scripted(monkeypatch, ["no"])  # the shaft is not free: aborted
+    code, _ = ctl(capsys, "-i", channel, "--local-node-id", "101", "identify", node, "run", "-m", "M5")
+    assert code == 2
+    code, out = ctl(capsys, "-i", channel, "--json", "identify", node)
+    assert json.loads(out)["step_name"] == "FAULT"
+
+
+def test_tune_designs_and_writes_the_gains(channel: str, capsys: pytest.CaptureFixture[str]) -> None:
+    code, out = ctl(capsys, "-i", channel, "tune", str(DEVICE_ID))
+    assert code == 0 and "unimoc.control.current.kp_d = 0.7" in out and "current 2000" in out, out
+    args = ("tune", str(DEVICE_ID), "design", "--current-bw", "1000", "--speed-bw", "20")
+    code, out = ctl(capsys, "-i", channel, "--json", *args, "--write")
+    result = json.loads(out)
+    assert code == 0 and result["written"]["unimoc.control.current.kp_d"] == pytest.approx(0.35)
+    assert result["written"]["unimoc.control.speed.kp"] == pytest.approx(0.5)
+    capsys.readouterr()
+    code = cli.main(["-i", channel, "tune", str(DEVICE_ID), "design"])
+    assert code == 2 and "bandwidth" in capsys.readouterr().err
