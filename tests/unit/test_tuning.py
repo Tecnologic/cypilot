@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from demo_bus import DEVICE_ID, demo_bus
 
-from cypilot.core.control import Controller, find_target
+from cypilot.core.control import Controller, SetpointMode, find_target
 from cypilot.core.scope import ScopeClient
 from cypilot.core.tuning import (
     TuningError,
@@ -124,6 +124,9 @@ def test_gains_are_written_and_a_step_answers_with_them(dsdl: Path) -> None:
                 speed = await step_test(controller, scope, target, "speed", 20.0, pole_pairs=15)
                 assert speed.unit == "rad/s" and "i_q_ref" in speed.extra
                 assert speed.response[-1] > 10.0
+                # Only the mode of the last step is published: the drive follows the last setpoint.
+                assert controller.setpoint_of(SetpointMode.SPEED, 101) == (0.0,)
+                assert controller.setpoint_of(SetpointMode.CURRENT, 107) is None
             finally:
                 feeding.cancel()
                 await controller.close()

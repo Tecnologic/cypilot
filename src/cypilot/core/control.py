@@ -300,6 +300,16 @@ class Controller:
             self._setpoints[key] = present
         self._retarget(present, tuple(float(v) for v in values), ramp)
 
+    def drop_other_setpoints(self, target: DriveTarget, mode: SetpointMode) -> None:
+        """Stops the publication of the drive's setpoints of other modes than ``mode``.
+
+        A UNIMOC drive follows the setpoint it received last: two modes published
+        at once would switch it back and forth.
+        """
+        for other, subject in target.setpoints.items():
+            if other != mode:
+                self._setpoints.pop((other, subject), None)
+
     def setpoint_of(self, mode: SetpointMode, subject: int) -> tuple[float, ...] | None:
         present = self._setpoints.get((mode, subject))
         return present.value if present else None

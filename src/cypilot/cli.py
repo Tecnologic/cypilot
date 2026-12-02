@@ -727,14 +727,14 @@ def _cmd_stop(args: argparse.Namespace) -> int:
             controller = Controller(session)
             await controller.stop_all(targets)
             await controller.close()
-            # A running startup aid ignores readiness (cypilot.core.startup); ABORT is a no-op elsewhere.
+            # A running startup aid or identification ignores readiness; ABORT is a no-op elsewhere.
             aborted = await abort_running(session.node, [t.node_id for t in targets])
             return [t.node_id for t in targets], aborted
 
     stopped, aborted = asyncio.run(run())
     text = "SLEEP sent to " + (", ".join(map(str, stopped)) or "no drive")
     if aborted:
-        text += "; startup aid ABORT sent to " + ", ".join(map(str, aborted))
+        text += "; commissioning ABORT (startup aid, identification) sent to " + ", ".join(map(str, aborted))
     _print(args, {"sleep_sent_to": stopped, "startup_abort_sent_to": aborted}, text)
     return 0
 

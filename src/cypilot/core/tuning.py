@@ -360,6 +360,7 @@ async def step_test(
             timeout_s=3.0,
         )
 
+    controller.drop_other_setpoints(target, mode)  # the drive follows the setpoint it received last
     controller.set_setpoint(target, mode, setpoint(offset))
     await asyncio.sleep(SETTLE)
     try:

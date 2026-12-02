@@ -96,10 +96,16 @@ cypilot-ctl --json regs 10 > drive10.json
 cypilot-ctl caps 10                               # what the node supports, its ports and their types
 cypilot-ctl run 10 --current 0,2 --for 3          # enable, hold i_q = 2 A for 3 s, ramp down, disable
 cypilot-ctl run 10 --home --position 1 --for 3    # UNIMOC: home against the stop, then 1 rad from it
-cypilot-ctl stop                                  # SLEEP to every drive and zero setpoints, at once; aborts a startup aid
+cypilot-ctl stop                                  # SLEEP to every drive and zero setpoints, at once; aborts a
+                                                  # startup aid or an identification
 cypilot-ctl startup 10                            # UNIMOC's hardware startup aid: the step and the results
 cypilot-ctl startup 10 run                        # step by step at the terminal; Ctrl+C or the end of the input abort it
 cypilot-ctl startup 10 abort
+cypilot-ctl identify 10                           # UNIMOC's motor identification: the step and the results
+cypilot-ctl identify 10 run -m M1,M2,M5,M4,M3     # asks for the free shaft and checks the M4 turn with you
+cypilot-ctl identify 10 apply --results R,L_d,L_q,L --store   # the reviewed values into the settings
+cypilot-ctl tune 10                               # loop gains, motor data and the bandwidths they give
+cypilot-ctl tune 10 design --current-bw 2000 --speed-bw 20 --write   # gains from the motor data
 cypilot-ctl recover 10                            # STANDBY clears a trip; --restart for a latched E-stop
 cypilot-ctl sim 10 pause                          # simulated drive: status, pause, run, advance N, reset
 cypilot-ctl sim 10 advance 16000                  # one second of virtual time, as fast as it runs
@@ -216,12 +222,28 @@ Within that:
   readiness too; the drive disengages by its own timeout.
 - **STOP ALL (Esc)** works for every client, also without control: `SLEEP` to
   every drive, zero setpoints and the end of all publications, at once. It
-  also aborts a running startup aid, which ignores readiness.
-- **Startup aid** (Control view, a UNIMOC drive with the commissioning status): the
-  hardware bring-up of a new board, step by step (Start, Next, the multimeter
-  and clamp-meter readings, Abort). It is aborted with the operator's lease,
-  by STOP ALL and by the E-stop; phase 2 starts only after the confirmation
-  that the motor is connected. Store the calibration after DONE.
+  also aborts a running startup aid or motor identification, which ignore
+  readiness.
+- **Commissioning** (a UNIMOC drive with the commissioning status), in three steps:
+  - **Startup aid:** the hardware bring-up of a new board, step by step
+    (Start, Next, the multimeter and clamp-meter readings, Abort); phase 2
+    starts only after the confirmation that the motor is connected. Store the
+    calibration after DONE.
+  - **Motor identification** (UNIMOC v0.5.0): pick M1 (R_s, dead time), M2
+    (L_d, L_q), M5 (Hall offset), M4 (one turn at the set pole pairs), M3
+    (psi_PM by a coast-down). The motor turns only after the confirmation that
+    the shaft is free; after M4 you say whether the shaft turned exactly once
+    or enter the right pole pairs and turn again. The results stand next to
+    the present settings with the drive's checks; apply the ones you approve
+    and store them.
+  - **Controller:** the current, speed and position gains from the motor data
+    and a bandwidth per loop (written live, also while enabled), and a step
+    test of the d or q current or of the speed on the enabled drive, with rise
+    time, overshoot and settling time. A d-current step makes no torque; a q
+    or speed step turns the motor.
+
+  A running startup aid or identification is aborted with the operator's
+  lease, by STOP ALL and by the E-stop; Abort works for every client.
 - **Home** (Setpoint card, position mode, a UNIMOC drive with the homing state):
   the enabled drive runs against its stop and takes it as position 0; the
   chip shows the run. Disabling, STOP ALL and the end of the lease end it.

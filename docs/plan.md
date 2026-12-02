@@ -393,8 +393,9 @@ the hub sends each change to the clients as a `startup` event. The contract
 came with UNIMOC v0.4.0 (`DEFAULT_UNIMOC_REF`); a drive of v0.3.0 shows no
 startup panel.
 
-The Control view has a panel for it when the node has
-`uavcan.pub.commissioning.id` (`core/startup.py`, `/api/nodes/{id}/startup`):
+The Commissioning view (step 1; up to v0.4.0 in the Control view) has a
+panel for it when the node has `uavcan.pub.commissioning.id`
+(`core/startup.py`, `/api/nodes/{id}/startup`):
 the step, its state (measuring with its progress, waiting, needs a reading,
 done, failed, aborted), what to do in it, fields for the two meter readings in
 the steps that need them, Start, Next and Abort, the passed and failed steps
@@ -418,21 +419,79 @@ aborts the run on Ctrl+C, the end of the input or an error (there is no lease:
 a killed process leaves the run to the E-stop). `cypilot-ctl stop` aborts it
 like stop all.
 
-### 7.8 Motor identification (planned)
+### 7.8 Motor identification
 
-The motor parameters (R, L_d, L_q, flux, pole-pair check, Hall offset,
-inertia and friction, the derived loop gains) get a second assisted flow
-after the startup aid, planned in UNIMOC (`docs/motor_identification_plan.md`
-there, sections 5.4 and 6): a "Motor identification" card that sends the
-actions as ExecuteCommand (with the refusal reasons), follows progress and
-completion on the drive's status message `unimoc.drive.CommissioningStatus`
-instead of polling, and reviews the result registers `unimoc.identify.result.*`;
-the same safety rules as the startup aid (lease,
-stop all, E-stop, abort open to all), a confirmation before the first
-rotation, the pole pairs measured or entered and checked, the results
-reviewed, compared and approved by the operator before Apply and Store, and the result saved as the profile of the motor type for the
-other drives. `cypilot-ctl identify` is the same at the terminal. cypilot
-follows the UNIMOC release that brings the registers.
+UNIMOC v0.5.0 (`DEFAULT_UNIMOC_REF`) measures the motor on the commissioning
+interface of the startup aid (its `docs/motor_identification_plan.md` and
+`docs/bring_up_guide.md`, "Motor Identification"): START_IDENTIFICATION
+(0x0201) with the measurements, CONTINUE `shaft-free` once before the motor
+turns, ABORT; the status message with procedure IDENTIFICATION (step 1 M1,
+2 and 3 the d and q axis of M2, 7 M5, 8 M4, 6 M3, 4 DONE, 5 FAULT); the
+results as the read-only registers `unimoc.identify.result.*`, NaN until
+measured and cleared by every start.
+
+| | Measures | Shaft | Result registers | Setting |
+|---|---|---|---|---|
+| M1 | R_s and the dead time (d current at five levels, three angles) | still | `R`, `dead_time`, `dead_time_voltage` | `unimoc.motor.stator.R`, `unimoc.control.dtc.dead_time` |
+| M2 | L_d, L_q (a sine on each axis) | still | `L_d`, `L_q`, `L`, `R_ac` (check of R, 20 %) | `unimoc.motor.pmsm.L_d`, `.L_q`, `unimoc.motor.stator.L` |
+| M5 | Hall offset and order (slow rotation both ways) | turns | `hall_offset`, `hall_map`, `hall_deviation` (10 degrees), `hall_lag` | `unimoc.observer.hall.offset`, `.map` (`.enable`) |
+| M4 | one revolution at the set pole pairs | turns | `turn_pole_pairs` | the operator checks the mark |
+| M3 | psi_PM by a coast-down | spins up | `flux_pm`, `flux_pm_spread` (3 %) | `unimoc.motor.pmsm.flux_pm` |
+
+`core/identification.py` (`MotorIdentification`, on the shared
+`CommissioningClient` and `StatusWatch` of `core/startup.py`), the hub's
+`identification` events, `/api/nodes/{id}/identification`, step 2 of the
+Commissioning view and `cypilot-ctl identify NODE [status|run|abort|apply]`:
+
+- The measurements are picked; the drive runs them in its order. The motor
+  turns only after the operator confirmed the free shaft (CONTINUE
+  `shaft-free`, refused without the confirmation in the request).
+- M4 always passes in the drive: cypilot asks whether the shaft turned
+  exactly once; if not, the operator enters the pole pairs
+  (`unimoc.motor.pole_pairs`) and M4 turns again (a new run clears the other
+  results: apply them first).
+- The review sets each result next to the present setting with the change
+  and UNIMOC's checks; only values whose check holds can be approved. Apply
+  writes the approved values into their settings register by register
+  (UNIMOC's APPLY_IDENTIFICATION is still reserved), refused while a
+  procedure runs; Store keeps them. The Hall fusion can be switched on with
+  the Hall offset.
+- Safety as the startup aid: one procedure at a time (the drive refuses the
+  other, and each panel says why), aborted with the lease, by stop all and
+  by the E-stop; the abort is open to every client.
+
+Open, with UNIMOC: M6 (inertia and friction), the derived gains (I6) and
+APPLY_IDENTIFICATION, then the profile of a motor type copied to the other
+drives (the profiles of section 5 already copy the applied settings).
+
+### 7.9 Controller commissioning
+
+The loop gains take effect at once, also while engaged (UNIMOC's live
+tuning). `core/tuning.py`, `/api/nodes/{id}/tuning` (design, write, step),
+step 3 of the Commissioning view and `cypilot-ctl tune NODE [show|design]`:
+
+- **Design** from the motor data and one bandwidth per loop [rad/s], as
+  UNIMOC's factory defaults: current PI `kp = L w_c`, `ki = R w_c` per axis
+  (pole-zero cancellation: a first-order closed loop at `w_c`); speed
+  `kp = J w_s` [N m s/rad], `ki = w_s / 4` (1/T_i); position `kp = w_p`.
+  Warnings: a current bandwidth above a twentieth of the 16 kHz control
+  rate, a speed bandwidth above a tenth of the current one, a position
+  bandwidth above a quarter of the speed one. The present bandwidths follow
+  from the present gains. Only the loops given are designed; the operator can
+  edit each gain before Write.
+- **Step test** on a drive the operator enabled (it never engages one): the
+  setpoint before holds 0.3 s, a cymon capture is armed, the step goes out
+  on the controller's setpoint publication, the capture is read, and the
+  setpoint returns. The d-current step (default) triggers on `i_d_ref` at the
+  control rate and makes no torque on a PMSM; a q-current step makes torque;
+  a speed step captures `electrical_speed` and `i_q_ref` with an immediate
+  trigger and finds the step in the current demand (the drive ramps the
+  reference by `unimoc.control.speed.accel_limit`). Rise time 10-90 %,
+  overshoot, settling time (2 %) and the final value; the previous step stays
+  in the plot.
+
+The demo device has the settings and a PMSM model behind the current and
+speed setpoints, with a one-cycle delay, so a too high gain rings there too.
 
 ## 8. Signals, plots, scope
 
