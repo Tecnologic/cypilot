@@ -200,12 +200,21 @@ class ScopeClient:
 
     async def capture(self, node_id: int, request: CaptureRequest) -> Capture:
         """Set up, arm, wait for completion, read out; emits ``capture`` events on the way."""
+        await self.start_capture(node_id, request)
+        return await self.finish_capture(node_id, request.timeout_s)
+
+    async def start_capture(self, node_id: int, request: CaptureRequest) -> float:
+        """Set up and arm a capture; the actual sample period [us]. Then cause the event and finish it."""
         if request.trigger_mode not in TRIGGER_MODES:
             raise ScopeError(f"unknown trigger mode {request.trigger_mode!r}")
         await self._setup(node_id, request)
         await self._arm(node_id, request)
+        return self._periods.get(node_id, request.sample_period_us)
+
+    async def finish_capture(self, node_id: int, timeout_s: float) -> Capture:
+        """Waits for the armed capture to complete (disarms it on a timeout) and reads it."""
         loop = asyncio.get_running_loop()
-        await self._wait(node_id, loop.time() + request.timeout_s, request.timeout_s)
+        await self._wait(node_id, loop.time() + timeout_s, timeout_s)
         return await self.read(node_id)
 
     async def multi_capture(

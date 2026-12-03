@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 from typing import Any
 
@@ -121,7 +122,8 @@ def test_abort_reaches_every_drive_and_the_status_tells_the_reason(dsdl: Path) -
                 await aid.abort()
                 await wait_for(lambda: devices[0].startup.step == startup.FAULT)
 
-                # Refused while engaged, with the drive's reason.
+                # Refused while engaged, with the drive's reason (the readiness held, as if published).
+                devices[0].readiness_deadline = time.monotonic() + 60.0
                 devices[0].engaged = True
                 with pytest.raises(StartupError, match="engaged"):
                     await aid.start()
@@ -137,7 +139,7 @@ def test_a_node_without_the_status_register_has_no_aid(dsdl: Path) -> None:
             del devices[0].node.registry[startup.STATUS_ID]
             aid = StartupAid(session.node, DEVICE_ID)
             try:
-                with pytest.raises(StartupError, match="no startup aid"):
+                with pytest.raises(StartupError, match="no commissioning interface"):
                     await aid.state()
             finally:
                 aid.close()

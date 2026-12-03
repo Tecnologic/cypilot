@@ -181,7 +181,7 @@ class Controller:
             Chip.TRIPPED: "a trip is latched; recover it (STANDBY) first",
             Chip.FAULT: "the power stage reports a fault; recover it first",
             Chip.BLOCKED: "the external enable is missing (E-stop loop open)",
-            Chip.LOCAL_CONTROL: "the drive is under local control (e-bike); it engages by itself",
+            Chip.LOCAL_CONTROL: "the accelerator has the drive (local control), not the bus readiness",
         }
         for chip in node.chips:
             if chip in refusals:
@@ -299,6 +299,16 @@ class Controller:
             present = _Setpoint(mode, subject, tuple(0.0 for _ in values), tuple(0.0 for _ in values), 0.0)
             self._setpoints[key] = present
         self._retarget(present, tuple(float(v) for v in values), ramp)
+
+    def drop_other_setpoints(self, target: DriveTarget, mode: SetpointMode) -> None:
+        """Stops the publication of the drive's setpoints of other modes than ``mode``.
+
+        A UNIMOC drive follows the setpoint it received last: two modes published
+        at once would switch it back and forth.
+        """
+        for other, subject in target.setpoints.items():
+            if other != mode:
+                self._setpoints.pop((other, subject), None)
 
     def setpoint_of(self, mode: SetpointMode, subject: int) -> tuple[float, ...] | None:
         present = self._setpoints.get((mode, subject))

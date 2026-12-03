@@ -12,7 +12,7 @@ Bits  Meaning
 4     trip latched (overcurrent or overvoltage), cleared by STANDBY
 5     emergency stop latched, cleared by a restart
 6     settings pending (wait for the disengage)
-7     local control: the node engages by itself (e-bike)
+7     local control: the accelerator has the drive, not the bus readiness
 ====  ===========================================================
 
 Bits 4 to 7 come with UNIMOC v0.2.0 (F1). With older firmware they read 0;

@@ -87,12 +87,24 @@ function download(name, text, type) {
 
 function stamp() { return new Date().toISOString().replace(/[:.]/g, '-'); }
 
+function newIdent() {
+  return { state: null, error: '', pick: ['M1', 'M2'], approve: [], enableHall: true, store: true, polePairs: '', turnChecked: false };
+}
+
+function newTune() {
+  return {
+    state: null, error: '', bw: { current: '', speed: '', position: '' }, design: null, store: false,
+    step: { loop: 'current_d', amplitude: 2, offset: 0 }, result: null, previous: null, running: false,
+  };
+}
+
 window.cypilot = function () {
   return {
     clientId: CLIENT_ID,
     views: [
       { id: 'bus', label: 'Bus' }, { id: 'nodes', label: 'Nodes' }, { id: 'registers', label: 'Registers' },
-      { id: 'control', label: 'Control' }, { id: 'plots', label: 'Plots' }, { id: 'scope', label: 'Scope' },
+      { id: 'control', label: 'Control' }, { id: 'commission', label: 'Commissioning' },
+      { id: 'plots', label: 'Plots' }, { id: 'scope', label: 'Scope' },
       { id: 'sim', label: 'Simulation' }, { id: 'runs', label: 'Runs' }, { id: 'expert', label: 'Monitor' },
       { id: 'log', label: 'Log' }, { id: 'wifi', label: 'Wi-Fi' },
     ],
@@ -139,6 +151,13 @@ window.cypilot = function () {
     },
     sim: { status: null, error: '', cycles: 16000 },
     startup: { state: null, error: '', vdc: '', current: '' },
+    commissionSteps: [
+      { id: 'startup', label: 'Startup aid' }, { id: 'identify', label: 'Motor identification' },
+      { id: 'controller', label: 'Controller' },
+    ],
+    commission: { tab: loadSaved('cypilot.commission', 'startup') },
+    ident: newIdent(),
+    tune: newTune(),
     log: [],
     logLevel: 'info',
     logNode: '',
@@ -260,6 +279,7 @@ window.cypilot = function () {
         case 'run': this.onRun(e); break;
         case 'wifi': this.loadWifi(); break;
         case 'startup': this.onStartup(e); break;
+        case 'identification': this.onIdentification(e); break;
         case 'homing': if (e.node_id === this.selected) this.homing = e.state; break;
       }
     },
@@ -286,7 +306,7 @@ window.cypilot = function () {
       if (this.selected === null) return;
       if (this.view === 'registers' && !this.registers.length) this.loadRegisters();
       if (this.view === 'control' && !this.target) this.loadTarget();
-      if (this.view === 'control') this.loadStartup();
+      if (this.view === 'commission') this.loadCommission();
       if (this.view === 'plots' && !this.plotSources.length) this.loadSources();
       if (this.view === 'scope' && !Object.keys(this.scope.infos).length) this.loadScope();
       if (this.view === 'sim') { this.loadSim(); if (!this.registers.length) this.loadRegisters(); }
@@ -380,6 +400,9 @@ window.cypilot = function () {
       this.registers = []; this.target = null; this.targetError = ''; this.homing = null; this.plotSources = [];
       this.sim.status = null; this.sim.error = '';
       this.startup = { state: null, error: '', vdc: '', current: '' };
+      this.ident = newIdent();
+      this.tune = newTune();
+      if (plots.step) { plots.step.destroy(); delete plots.step; }
       this.$nextTick(() => this.onView());
     },
     async command(name) {
@@ -528,6 +551,222 @@ window.cypilot = function () {
     },
     startupSteps() {
       return Object.entries(this.startup.state?.passed ?? {}).filter(([name]) => !['DONE', 'FAULT'].includes(name));
+    },
+
+    // --- Commissioning: the steps ------------------------------------------------------
+
+    loadCommission() {
+      if (!this.node()?.unimoc) return;
+      if (!this.target) this.loadTarget();
+      this.loadStartup();
+      if (this.commission.tab === 'identify') this.loadIdent();
+      if (this.commission.tab === 'controller') this.loadTune();
+    },
+    showStep(id) {
+      this.commission.tab = id;
+      save('cypilot.commission', id);
+      this.loadCommission();
+    },
+    stepRunning(id) {
+      if (id === 'startup') return !!this.startup.state?.running;
+      if (id === 'identify') return !!this.ident.state?.running;
+      return this.tune.running;
+    },
+    fmtQty(value, unit = '') {
+      if (value === null || value === undefined) return '—';
+      const text = Math.abs(value) >= 1e5 || (Math.abs(value) < 1e-3 && value !== 0) ? value.toExponential(3) : Number(value.toPrecision(4)).toString();
+      return unit ? `${text} ${unit}` : text;
+    },
+    fmtSeconds(seconds) {
+      if (seconds === null || seconds === undefined) return 'not within the capture';
+      if (seconds < 1e-3) return `${(seconds * 1e6).toFixed(0)} µs`;
+      if (seconds < 1) return `${(seconds * 1e3).toFixed(2)} ms`;
+      return `${seconds.toFixed(3)} s`;
+    },
+
+    // --- Motor identification (UNIMOC v0.5.0) --------------------------------------------
+
+    async loadIdent() {
+      if (this.selected === null || !this.node()?.unimoc) return;
+      const node = this.selected;
+      try {
+        const state = await api('GET', `/api/nodes/${node}/identification`);
+        if (node !== this.selected) return;
+        this.ident.state = state;
+        this.ident.error = '';
+        const valid = state.results.filter(r => r.applicable).map(r => r.name);
+        this.ident.approve = this.ident.approve.filter(n => valid.includes(n));
+        if (!this.ident.approve.length) this.ident.approve = valid;
+        if (this.ident.polePairs === '' && state.pole_pairs !== null) this.ident.polePairs = state.pole_pairs;
+      } catch (e) {
+        if (node === this.selected) { this.ident.state = null; this.ident.error = e.message; }
+      }
+    },
+    onIdentification(e) {
+      // The status message of the drive with procedure IDENTIFICATION, on every change.
+      if (!e.state || e.node_id !== this.selected) return;
+      if (this.startup.state) this.startup.state = { ...this.startup.state, other: e.state.running ? 'identification' : null };
+      if (!this.ident.state) return;
+      const ended = this.ident.state.running && !e.state.running;
+      this.ident.state = { ...this.ident.state, ...e.state };
+      if (ended) this.loadIdent();
+    },
+    identRows() { return (this.ident.state?.results ?? []).filter(r => r.value !== null); },
+    identResult(name) { return this.ident.state?.results?.find(r => r.name === name)?.value ?? null; },
+    identStepText() {
+      const s = this.ident.state;
+      return s.measurement ? `${s.step_name}: ${s.measurements[s.measurement]}` : s.step_name;
+    },
+    identChip() {
+      const s = this.ident.state;
+      if (s.running) return 'warn';
+      if (['failed', 'aborted'].includes(s.state)) return 'bad';
+      return s.state === 'done' ? 'on' : '';
+    },
+    identMark(name) {
+      const s = this.ident.state;
+      if (s.passed?.[name]) return 'passed';
+      if (s.failed?.[name]) return 'check failed';
+      return s.running && s.measurement === name ? '…' : '';
+    },
+    identTurnCheck() {
+      const s = this.ident.state;
+      return !!s && !s.running && s.step_name === 'DONE' && s.passed?.M4 && this.identResult('turn_pole_pairs') !== null
+        && !this.ident.turnChecked;
+    },
+    async identAction(action, measurements = null) {
+      const s = this.ident.state;
+      const body = { action };
+      if (action === 'start') {
+        const picks = measurements ?? this.ident.pick;
+        const turning = picks.filter(m => s.rotating.includes(m));
+        let text = `Start the motor identification (${picks.join(', ')})? The drive releases its outputs; the motor may jerk while it aligns.`;
+        if (turning.length) text += ` ${turning.join(', ')} turn the motor: the drive asks for the free shaft first.`;
+        if (this.identRows().length) text += ' The results of the last run are cleared.';
+        if (!confirm(text)) return;
+        body.measurements = picks;
+        this.ident.turnChecked = false;
+      }
+      if (action === 'continue') {
+        if (!confirm('The motor will turn now. Is the shaft free of any load and the area clear?')) return;
+        body.shaft_free = true;
+      }
+      try {
+        const res = await api('POST', `/api/nodes/${this.selected}/identification`, body);
+        this.ident.state = { ...this.ident.state, ...res };
+      } catch (e) { this.fail(e); }
+      if (action === 'abort') await this.loadIdent();
+    },
+    async identApply() {
+      const names = this.ident.approve;
+      const store = this.ident.store;
+      if (!confirm(`Apply ${names.join(', ')} to the drive's settings${store ? ' and store them' : ''}?`)) return;
+      const body = { action: 'apply', names, enable_hall: this.ident.enableHall && names.includes('hall_offset'), store };
+      try {
+        const res = await api('POST', `/api/nodes/${this.selected}/identification`, body);
+        const n = Object.keys(res.applied ?? {}).length;
+        this.notify(`Applied ${n} setting(s)${res.stored ? ' and stored them' : ''}`);
+      } catch (e) { this.fail(e); }
+      this.registers = [];
+      this.tune.state = null;
+      await this.loadIdent();
+    },
+    async identRepeatTurn() {
+      const pairs = Number(this.ident.polePairs);
+      try {
+        await api('POST', `/api/nodes/${this.selected}/identification`, { action: 'pole-pairs', pole_pairs: pairs });
+        this.notify(`unimoc.motor.pole_pairs = ${pairs}`);
+      } catch (e) { this.fail(e); return; }
+      this.ident.pick = ['M4'];
+      await this.identAction('start', ['M4']);
+    },
+
+    // --- Controller: loop design and step tests ----------------------------------------
+
+    async loadTune() {
+      if (this.selected === null || !this.node()?.unimoc) return;
+      const node = this.selected;
+      try {
+        const state = await api('GET', `/api/nodes/${node}/tuning`);
+        if (node !== this.selected) return;
+        this.tune.state = state;
+        this.tune.error = '';
+      } catch (e) {
+        if (node === this.selected) { this.tune.state = null; this.tune.error = e.message; }
+      }
+    },
+    tuneMotorRows() {
+      return [
+        ['R_s', 'unimoc.motor.stator.R', 'Ohm'], ['L_d', 'unimoc.motor.pmsm.L_d', 'H'], ['L_q', 'unimoc.motor.pmsm.L_q', 'H'],
+        ['psi_PM', 'unimoc.motor.pmsm.flux_pm', 'Wb'], ['J', 'unimoc.motor.mechanics.J', 'kg m²'],
+        ['pole pairs', 'unimoc.motor.pole_pairs', ''], ['i_max', 'unimoc.motor.limits.i_max', 'A'],
+      ];
+    },
+    bwText(b) {
+      const one = (name, v) => (v ? `${name} ${+v.toPrecision(3)} rad/s (${+(v / 2 / Math.PI).toPrecision(3)} Hz)` : null);
+      return [one('current', b.current), one('speed', b.speed), one('position', b.position)].filter(Boolean).join(', ') || 'unknown';
+    },
+    async tuneDesign() {
+      const body = {};
+      for (const loop of ['current', 'speed', 'position']) {
+        if (this.tune.bw[loop] !== '' && Number(this.tune.bw[loop]) > 0) body[loop] = Number(this.tune.bw[loop]);
+      }
+      if (!Object.keys(body).length) { this.notify('Enter the bandwidth of the loop(s) to design', true); return; }
+      try { this.tune.design = await api('POST', `/api/nodes/${this.selected}/tuning/design`, body); } catch (e) { this.fail(e); }
+    },
+    async tuneWrite() {
+      const gains = Object.fromEntries(Object.entries(this.tune.design.gains).map(([k, v]) => [k, Number(v)]));
+      try {
+        const res = await api('PUT', `/api/nodes/${this.selected}/tuning`, { gains, store: this.tune.store });
+        this.notify(`Wrote ${Object.keys(res.written).length} gain(s)${res.stored ? ' and stored them' : ''}`);
+        this.tune.design = null;
+      } catch (e) { this.fail(e); }
+      this.registers = [];
+      await this.loadTune();
+    },
+    stepHint() {
+      return {
+        current_d: 'A d-current step makes no torque on a PMSM: the rotor only aligns. Trigger on i_d_ref, 16 kHz trace.',
+        current_q: 'A q-current step makes torque: the shaft accelerates. Lock it, or keep the step short and small.',
+        speed: 'The motor turns: free shaft, area clear. The trace shows the speed and the current demand.',
+      }[this.tune.step.loop];
+    },
+    async tuneStep() {
+      const step = this.tune.step;
+      if (step.loop !== 'current_d' && !confirm(`${this.stepHint()} Run the step of ${step.amplitude} from ${step.offset}?`)) return;
+      this.tune.running = true;
+      try {
+        const res = await api('POST', `/api/nodes/${this.selected}/tuning/step`, {
+          loop: step.loop, amplitude: Number(step.amplitude), offset: Number(step.offset),
+        });
+        this.tune.previous = this.tune.result?.loop === res.loop ? this.tune.result : null;
+        this.tune.result = res;
+        this.$nextTick(() => this.drawStep());
+      } catch (e) { this.fail(e); }
+      this.tune.running = false;
+    },
+    drawStep() {
+      const el = document.getElementById('step-plot');
+      const r = this.tune.result;
+      if (!el || !r) return;
+      if (plots.step) plots.step.destroy();
+      const ms = (t) => t.map(v => v * 1e3);
+      const tables = [[ms(r.t), r.reference, r.response]];
+      const series = [{ label: 't [ms]' },
+        { label: `reference [${r.unit}]`, stroke: COLORS[1], width: 1.5, points: { show: false } },
+        { label: `response [${r.unit}]`, stroke: COLORS[0], width: 2, points: { show: false } }];
+      if (this.tune.previous) {
+        tables.push([ms(this.tune.previous.t), this.tune.previous.response]);
+        series.push({ label: 'previous', stroke: COLORS[2], width: 1.5, dash: [6, 4], spanGaps: true, points: { show: false } });
+      }
+      const opts = {
+        width: Math.max(280, el.clientWidth || 600), height: window.innerHeight < 700 ? 220 : 300,
+        scales: { x: { time: false } }, series,
+        axes: [0, 1].map(() => ({ stroke: '#888', grid: { stroke: 'rgba(128,128,128,.2)' }, ticks: { stroke: 'rgba(128,128,128,.3)' } })),
+        legend: { live: true },
+      };
+      el.innerHTML = '';
+      plots.step = new uPlot(opts, tables.length === 1 ? tables[0] : uPlot.join(tables), el);
     },
 
     async recover() {

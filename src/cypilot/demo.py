@@ -22,7 +22,13 @@ It behaves like a small drive with cymon-lib:
   ``uavcan.pub.homing_state`` (subject 204);
 - UNIMOC's startup aid: the commissioning commands, the status message
   ``unimoc.drive.CommissioningStatus.0.1`` on subject 215 and the result
-  registers (:class:`DemoStartup`).
+  registers (:class:`DemoStartup`);
+- UNIMOC's motor identification on the same interface, with the result
+  registers ``unimoc.identify.result.*`` (:class:`DemoIdentification`);
+- a motor: the settings registers of the motor and of the control loops, and
+  a PMSM model behind a current and a speed setpoint (subjects 107 and 101)
+  with the trace variables ``i_d_ref`` .. ``electrical_speed``, so a step
+  test of the loops answers with the gains written (:class:`DemoMotor`).
 
 Import only after :func:`cypilot.dsdl.ensure_dsdl`.
 """
@@ -33,7 +39,7 @@ import asyncio
 import hashlib
 import math
 import time
-from typing import Any
+from typing import Any, ClassVar
 
 import cymon as cymon_dsdl
 import pycyphal.application
@@ -44,6 +50,7 @@ import uavcan.diagnostic
 import uavcan.node
 import uavcan.primitive.array
 import uavcan.primitive.scalar
+import uavcan.si.unit.angular_velocity
 from pycyphal.application.register import Bit, Natural8, Natural16, Real32, String, Value
 
 from cypilot import __version__
@@ -57,11 +64,15 @@ SERVICE_IDS = {
 }
 TELEMETRY_SUBJECT = 1000
 READINESS_SUBJECT = 106
+CURRENT_SETPOINT_SUBJECT = 107
+SPEED_SETPOINT_SUBJECT = 101
 COMMISSIONING_SUBJECT = 215
 HOMING_SUBJECT = 204
 RESET_TIMING, START_HOMING = 0x0300, 0x0400
 HOMING_IDLE, HOMING_SEARCHING, HOMING_DONE, HOMING_FAULT = 0, 1, 3, 4
 ENGAGED = 3
+MAX_BATCH = 0.05
+"""Seconds of control cycles the demo runs at most in one batch; it drops what it falls behind beyond."""
 
 IDLE, CONFIGURED, ARMED, TRIGGERED, COMPLETE = range(5)
 RISING, FALLING, HYSTERESIS, IMMEDIATE = range(4)
@@ -342,6 +353,356 @@ class DemoStartup:
         )
 
 
+class DemoMotor:
+    """The motor and control settings of a UNIMOC drive as registers, and a PMSM model behind them.
+
+    The true motor (:attr:`TRUE`) differs from the factory settings, so an
+    identification finds other values than the settings hold, and the loops
+    answer a step with the gains the registers hold: the current PI on
+    ``L di/dt = u - R i`` (the voltage limited), the speed PI
+    ``T = kp (e + ki int e)`` on ``J dw/dt = T - B w``.
+    """
+
+    TRUE: ClassVar[dict[str, float]] = {
+        "R": 0.12,
+        "L_d": 3.1e-4,
+        "L_q": 3.6e-4,
+        "flux_pm": 0.0215,
+        "J": 0.004,
+        "pole_pairs": 15,
+    }
+    FRICTION = 1e-3
+    """Viscous friction [N m s/rad]."""
+    V_MAX = 24.0
+
+    SETTINGS: ClassVar[dict[str, tuple[str, float]]] = {
+        "unimoc.motor.pole_pairs": ("natural8", 15),
+        "unimoc.motor.stator.R": ("real32", 0.15),
+        "unimoc.motor.stator.L": ("real32", 3.5e-4),
+        "unimoc.motor.pmsm.L_d": ("real32", 3.5e-4),
+        "unimoc.motor.pmsm.L_q": ("real32", 3.5e-4),
+        "unimoc.motor.pmsm.flux_pm": ("real32", 0.023),
+        "unimoc.motor.mechanics.J": ("real32", 0.025),
+        "unimoc.motor.limits.i_max": ("real32", 15.0),
+        "unimoc.control.dtc.dead_time": ("real32", 0.0),
+        "unimoc.observer.hall.enable": ("natural8", 0),
+        "unimoc.observer.hall.offset": ("real32", 0.0),
+        "unimoc.observer.hall.map": ("natural8", 0),
+        "unimoc.control.current.kp_d": ("real32", 0.7),
+        "unimoc.control.current.ki_d": ("real32", 300.0),
+        "unimoc.control.current.kp_q": ("real32", 0.7),
+        "unimoc.control.current.ki_q": ("real32", 300.0),
+        "unimoc.control.speed.kp": ("real32", 0.3),
+        "unimoc.control.speed.ki": ("real32", 5.0),
+        "unimoc.control.pos.kp": ("real32", 10.0),
+    }
+    LIMITS: ClassVar[dict[str, tuple[float, float]]] = {
+        "unimoc.motor.pole_pairs": (1, 255),
+        "unimoc.observer.hall.enable": (0, 1),
+        "unimoc.observer.hall.map": (0, 5),
+    }
+    SIGNED = ("unimoc.observer.hall.offset",)
+
+    VARIABLES: ClassVar[list[tuple[str, str]]] = [
+        ("i_d_ref", "A"),
+        ("i_q_ref", "A"),
+        ("i_d", "A"),
+        ("i_q", "A"),
+        ("electrical_speed", "rad/s"),
+    ]
+
+    def __init__(self, registers: Any) -> None:
+        self.values = {name: value for name, (_, value) in self.SETTINGS.items()}
+        for name, (kind, _) in self.SETTINGS.items():
+            registers[name] = (
+                (lambda name=name, kind=kind: self._get(name, kind)),
+                (lambda value, name=name, kind=kind: self._set(name, kind, value)),
+            )
+        self.mode = "current"
+        self.setpoint_d = self.setpoint_q = self.setpoint_speed = 0.0
+        self.i_d_ref = self.i_q_ref = self.i_d = self.i_q = self.omega = 0.0
+        self._int_d = self._int_q = self._int_speed = 0.0
+        self._applied: dict[str, float] = {}
+        self._pending: list[tuple[float, str, tuple[float, ...]]] = []
+
+    def _get(self, name: str, kind: str) -> Value:
+        if kind == "natural8":
+            return Value(natural8=Natural8([int(self.values[name])]))
+        return Value(real32=Real32([self.values[name]]))
+
+    def _set(self, name: str, kind: str, value: Value) -> None:
+        number: float | None = None
+        for field in ("real32", "real64", "natural8", "natural16", "natural32", "integer8", "integer16"):
+            array = getattr(value, field, None)
+            if array is not None and len(array.value):
+                number = float(array.value[0])
+                break
+        if number is None or not math.isfinite(number):
+            return
+        low, high = self.LIMITS.get(name, (-math.inf if name in self.SIGNED else 0.0, math.inf))
+        if kind == "natural8":
+            number = float(round(number))
+        if low <= number <= high:
+            self.values[name] = number
+
+    def __getitem__(self, name: str) -> float:
+        return self.values[name]
+
+    def variable(self, index: int) -> float:
+        return [self.i_d_ref, self.i_q_ref, self.i_d, self.i_q, self.TRUE["pole_pairs"] * self.omega][index]
+
+    def tick(self, dt: float, engaged: bool) -> None:
+        """One control cycle of the drive and the motor."""
+        true = self.TRUE
+        i_max = self.values["unimoc.motor.limits.i_max"]
+        if not engaged and not (self.i_d or self.i_q or self.i_d_ref or self.i_q_ref or self._applied):
+            if self.omega:  # coasting
+                self.omega *= math.exp(-self.FRICTION / true["J"] * dt)
+                if abs(self.omega) < 1e-3:
+                    self.omega = 0.0
+            return
+        if not engaged:
+            self.i_d_ref = self.i_q_ref = 0.0
+            self._int_d = self._int_q = self._int_speed = 0.0
+        elif self.mode == "speed":
+            error = self.setpoint_speed - self.omega
+            self._int_speed += self.values["unimoc.control.speed.ki"] * error * dt
+            torque = self.values["unimoc.control.speed.kp"] * (error + self._int_speed)
+            k_t = 1.5 * true["pole_pairs"] * true["flux_pm"]
+            self.i_d_ref, self.i_q_ref = 0.0, max(-i_max, min(i_max, torque / k_t))
+        else:
+            self.i_d_ref = max(-i_max, min(i_max, self.setpoint_d))
+            self.i_q_ref = max(-i_max, min(i_max, self.setpoint_q))
+        for axis in ("d", "q"):
+            reference = self.i_d_ref if axis == "d" else self.i_q_ref
+            current = self.i_d if axis == "d" else self.i_q
+            error = reference - current if engaged else 0.0
+            integral = (self._int_d if axis == "d" else self._int_q) + self.values[
+                f"unimoc.control.current.ki_{axis}"
+            ] * error * dt
+            voltage = max(
+                -self.V_MAX,
+                min(self.V_MAX, self.values[f"unimoc.control.current.kp_{axis}"] * error + integral),
+            )
+            inductance = true["L_d"] if axis == "d" else true["L_q"]
+            # The PWM applies the voltage one cycle later, like a drive: a high gain rings.
+            applied = self._applied.pop(axis, 0.0)
+            if engaged and voltage:
+                self._applied[axis] = voltage
+            # Exact step of L di/dt = u - R i over the cycle.
+            decay = math.exp(-true["R"] * dt / inductance)
+            current = current * decay + (applied / true["R"]) * (1.0 - decay) if engaged else 0.0
+            if axis == "d":
+                self.i_d, self._int_d = current, integral
+            else:
+                self.i_q, self._int_q = current, integral
+        torque = 1.5 * true["pole_pairs"] * true["flux_pm"] * self.i_q
+        self.omega += (torque - self.FRICTION * self.omega) / true["J"] * dt
+
+    def on_current(self, i_d: float, i_q: float, at: float = 0.0) -> None:
+        """A current setpoint received at the monotonic time ``at``: it acts from the cycle of that time."""
+        self._pending.append((at, "current", (i_d, i_q)))
+
+    def on_speed(self, speed: float, at: float = 0.0) -> None:
+        self._pending.append((at, "speed", (speed,)))
+
+    def receive(self, until: float) -> None:
+        """Takes the setpoints received up to ``until``: the cycles run in batches, setpoints act in time."""
+        while self._pending and self._pending[0][0] <= until:
+            _, mode, values = self._pending.pop(0)
+            if mode == "current":
+                self.mode, (self.setpoint_d, self.setpoint_q) = "current", values
+            else:
+                if self.mode != "speed":
+                    self._int_speed = 0.0
+                self.mode, self.setpoint_speed = "speed", values[0]
+
+
+class DemoIdentification:
+    """UNIMOC's motor identification as the bus sees it: each step "measures" for :attr:`measure_time`.
+
+    START_IDENTIFICATION with ``M1`` .. ``M5`` (or a list; empty: M1,M2) while
+    neither engaged nor E-stopped nor the startup aid runs; the steps run in
+    the drive's order (M1, M2 d, M2 q, M5, M4, M3), the turning ones only
+    after CONTINUE ``shaft-free`` (WAITING, needs SHAFT_FREE, once); then
+    DONE with the results of :attr:`DemoMotor.TRUE` in ``unimoc.identify.result.*``.
+    M4 turns the set pole pairs and always passes, as in the firmware.
+    APPLY_IDENTIFICATION (UNIMOC v0.5.1) writes passed results into the
+    settings; :attr:`apply_command` False answers BAD_COMMAND as v0.5.0 did.
+    """
+
+    APPLY: ClassVar[dict[str, tuple[int, tuple[tuple[str, str], ...]]]] = {
+        "R": (1, (("R", "unimoc.motor.stator.R"),)),
+        "dead_time": (1, (("dead_time", "unimoc.control.dtc.dead_time"),)),
+        "L_d": (3, (("L_d", "unimoc.motor.pmsm.L_d"),)),
+        "L_q": (3, (("L_q", "unimoc.motor.pmsm.L_q"),)),
+        "L": (3, (("L", "unimoc.motor.stator.L"),)),
+        "flux_pm": (6, (("flux_pm", "unimoc.motor.pmsm.flux_pm"),)),
+        "hall": (
+            7,
+            (("hall_offset", "unimoc.observer.hall.offset"), ("hall_map", "unimoc.observer.hall.map")),
+        ),
+    }
+    """APPLY_IDENTIFICATION names: the step that must have passed, the results and their settings."""
+    apply_command = True
+
+    ORDER = (("M1", (1,)), ("M2", (2, 3)), ("M5", (7,)), ("M4", (8,)), ("M3", (6,)))
+    ROTATING_STEPS = (6, 7, 8)
+    DONE, FAULT = 4, 5
+    measure_time = 0.1
+
+    def __init__(self, registers: Any, motor: DemoMotor, engaged: Any, estopped: Any, startup: Any) -> None:
+        self._motor = motor
+        self._engaged = engaged
+        self._estopped = estopped
+        self._startup = startup
+        self.running = False
+        self.started = False
+        self.step = 0
+        self.queue: list[int] = []
+        self.passed = self.failed = self.fault = self.counter = 0
+        self.waiting_shaft = False
+        self.since = 0.0
+        self.results: dict[str, float] = {}
+        names = [
+            "R",
+            "dead_time",
+            "dead_time_voltage",
+            "L_d",
+            "L_q",
+            "L",
+            "R_ac",
+            "flux_pm",
+            "flux_pm_spread",
+            "hall_offset",
+            "hall_deviation",
+            "hall_lag",
+            "hall_map",
+            "turn_pole_pairs",
+        ]
+        for name in names:
+            registers["unimoc.identify.result." + name] = lambda name=name: Value(
+                real32=Real32([self.results.get(name, math.nan)])
+            )
+
+    def command(self, command: int, parameter: str) -> tuple[int, str]:
+        Status = uavcan.node.ExecuteCommand_1.Response
+        if command == 0x0201:
+            names = [part.strip().upper() for part in parameter.split(",") if part.strip()] or ["M1", "M2"]
+            if any(name not in dict(self.ORDER) for name in names):
+                return Status.STATUS_BAD_PARAMETER, "expected M1 to M5 or a list like M1,M2"
+            if self._engaged():
+                return Status.STATUS_BAD_STATE, "engaged: disengage first"
+            if self._estopped():
+                return Status.STATUS_BAD_STATE, "emergency stop latched: restart first"
+            if self.running:
+                return Status.STATUS_BAD_STATE, "the identification runs already"
+            if self._startup.running:
+                return Status.STATUS_BAD_STATE, "the startup aid runs"
+            self.queue = [step for name, steps in self.ORDER if name in names for step in steps]
+            self.running, self.started, self.passed, self.failed, self.fault = True, True, 0, 0, 0
+            self.results = {}
+            self._enter(self.queue.pop(0))
+            return Status.STATUS_SUCCESS, "started"
+        if command == 0x0202:
+            if not self.running or not self.waiting_shaft:
+                return Status.STATUS_BAD_STATE, "the identification does not wait"
+            if parameter != "shaft-free":
+                return Status.STATUS_BAD_PARAMETER, "confirm shaft-free"
+            self.waiting_shaft = False
+            self.since = time.monotonic()
+            return Status.STATUS_SUCCESS, ""
+        if command == 0x0205 and self.apply_command:
+            return self._apply(parameter)
+        return Status.STATUS_BAD_COMMAND, "not implemented"
+
+    def _apply(self, parameter: str) -> tuple[int, str]:
+        Status = uavcan.node.ExecuteCommand_1.Response
+        names = [part.strip() for part in parameter.split(",") if part.strip()]
+        if any(name not in self.APPLY for name in names):
+            return Status.STATUS_BAD_PARAMETER, "expected R,dead_time,L_d,L_q,L,flux_pm,hall"
+        if self.running:
+            return Status.STATUS_BAD_STATE, "a procedure runs"
+        passed = [name for name, (step, _) in self.APPLY.items() if self.passed >> step & 1]
+        names = names or passed
+        if not names:
+            return Status.STATUS_BAD_STATE, "no passed result to apply"
+        for name in names:
+            if name not in passed:
+                return Status.STATUS_BAD_STATE, f"{name}: not passed"
+        for name in names:
+            for result, setting in self.APPLY[name][1]:
+                self._motor.values[setting] = float(self.results[result])
+        return Status.STATUS_SUCCESS, "applied: STORE keeps them"
+
+    def abort(self, fault: int = DemoStartup.FAULT_ABORTED) -> None:
+        if self.running:
+            self.running, self.step, self.fault, self.waiting_shaft = False, self.FAULT, fault, False
+
+    def _enter(self, step: int) -> None:
+        self.step, self.since, self.counter = step, time.monotonic(), 0
+        if step in self.ROTATING_STEPS and not (self.passed & sum(1 << s for s in self.ROTATING_STEPS)):
+            self.waiting_shaft = True
+
+    def update(self) -> None:
+        """Ends a step once it has measured and enters the next one."""
+        if not self.running or self.waiting_shaft or time.monotonic() - self.since < self.measure_time:
+            return
+        true = DemoMotor.TRUE
+        step = self.step
+        if step == 1:
+            self.results.update(R=true["R"], dead_time=4.0e-7, dead_time_voltage=0.35)
+        elif step == 3:
+            mean = (true["L_d"] + true["L_q"]) / 2
+            self.results.update(L_d=true["L_d"], L_q=true["L_q"], L=mean, R_ac=true["R"] * 1.04)
+        elif step == 7:
+            self.results.update(hall_offset=0.52, hall_map=0.0, hall_deviation=0.03, hall_lag=0.05)
+            self.counter = 24
+        elif step == 8:
+            self.results["turn_pole_pairs"] = self._motor["unimoc.motor.pole_pairs"]
+            self.counter = int(self._motor["unimoc.motor.pole_pairs"])
+        elif step == 6:
+            self.results.update(flux_pm=true["flux_pm"], flux_pm_spread=0.004)
+        self.passed |= 1 << step
+        if self.queue:
+            self._enter(self.queue.pop(0))
+        else:
+            self.running, self.step = False, self.DONE
+
+    def status(self) -> Any:
+        import unimoc.drive
+
+        Message = unimoc.drive.CommissioningStatus_0_1
+        if self.running:
+            measured = time.monotonic() - self.since >= self.measure_time
+            state = Message.STATE_WAITING if self.waiting_shaft else Message.STATE_MEASURING
+            progress = (
+                0
+                if self.waiting_shaft
+                else min(99, int(100 * (time.monotonic() - self.since) / self.measure_time))
+            )
+            if measured and not self.waiting_shaft:
+                progress = 99
+        elif self.step == self.DONE:
+            state, progress = Message.STATE_DONE, 0
+        elif self.step == self.FAULT:
+            aborted = self.fault in (DemoStartup.FAULT_ABORTED, DemoStartup.FAULT_ESTOP)
+            state, progress = (Message.STATE_ABORTED if aborted else Message.STATE_FAILED), 0
+        else:
+            state, progress = Message.STATE_IDLE, 0
+        return Message(
+            procedure=Message.PROCEDURE_IDENTIFICATION,
+            step=self.step,
+            state=state,
+            needs=Message.NEEDS_SHAFT_FREE if self.running and self.waiting_shaft else Message.NEEDS_NONE,
+            progress=progress,
+            passed=self.passed,
+            failed=self.failed,
+            fault=self.fault,
+            counter=self.counter,
+        )
+
+
 class DemoDevice:
     def __init__(
         self,
@@ -354,6 +715,8 @@ class DemoDevice:
         env = {f"UAVCAN__SRV__{k.upper()}__ID": str(v) for k, v in SERVICE_IDS.items()}
         env["UAVCAN__PUB__TELEMETRY__ID"] = str(TELEMETRY_SUBJECT)
         env["UAVCAN__SUB__READINESS__ID"] = str(READINESS_SUBJECT)
+        env["UAVCAN__SUB__CURRENT_SETPOINT__ID"] = str(CURRENT_SETPOINT_SUBJECT)
+        env["UAVCAN__SUB__SPEED_SETPOINT__ID"] = str(SPEED_SETPOINT_SUBJECT)
         env["UAVCAN__PUB__COMMISSIONING__ID"] = str(COMMISSIONING_SUBJECT)
         env["UAVCAN__PUB__HOMING_STATE__ID"] = str(HOMING_SUBJECT)
         registry = pycyphal.application.make_registry(None, env)
@@ -384,13 +747,18 @@ class DemoDevice:
         registers["demo.store_count"] = lambda: Value(natural16=Natural16([self.store_count]))
         registers["unimoc.settings.pending"] = lambda: Value(bit=Bit([False]))
         self.startup = DemoStartup(registers, lambda: self.engaged, lambda: self.estopped)
+        self.motor = DemoMotor(registers)
+        self.identification = DemoIdentification(
+            registers, self.motor, lambda: self.engaged, lambda: self.estopped, self.startup
+        )
+        self._identification_last = False
         for name in ("uavcan.pub.cymon_trigger", "uavcan.sub.cymon_trigger"):
             registers[f"{name}.id"] = Value(natural16=Natural16([trigger_subject]))
             registers[f"{name}.type"] = Value(string=String("cymon.TriggerEvent.0.1"))
         self._trigger_pub: Any = None
         self._trigger_sub: Any = None
 
-        variables = [("sine", "A"), ("cosine", "A"), ("ramp", ""), ("engaged", "")]
+        variables = [("sine", "A"), ("cosine", "A"), ("ramp", ""), ("engaged", ""), *DemoMotor.VARIABLES]
         self.capture = CaptureEngine(variables, self._read_variable, tick_period_us)
         self._tick_period_s = tick_period_us * 1e-6
         self._tasks: list[asyncio.Task[None]] = []
@@ -405,9 +773,13 @@ class DemoDevice:
         self._telemetry = self.node.make_publisher(uavcan.primitive.array.Real32_1_0, "telemetry")
         self._readiness = self.node.make_subscriber(reg.udral.service.common.Readiness_0_1, "readiness")
         self._readiness.receive_in_background(self._on_readiness)
-        self._log = self.node.make_publisher(uavcan.diagnostic.Record_1)
         import unimoc.drive
 
+        current = self.node.make_subscriber(unimoc.drive.CurrentSetpoint_0_1, "current_setpoint")
+        current.receive_in_background(self._on_current_setpoint)
+        speed = self.node.make_subscriber(uavcan.si.unit.angular_velocity.Scalar_1_0, "speed_setpoint")
+        speed.receive_in_background(self._on_speed_setpoint)
+        self._log = self.node.make_publisher(uavcan.diagnostic.Record_1)
         self._commissioning = self.node.make_publisher(unimoc.drive.CommissioningStatus_0_1, "commissioning")
         self._commissioning_last: Any = None
         self._commissioning_due = 0.0
@@ -423,6 +795,8 @@ class DemoDevice:
         self.frequency = float(value.real32.value[0])
 
     def _read_variable(self, index: int) -> float:
+        if index >= 4:
+            return self.motor.variable(index - 4)
         w = 2 * math.pi * self.frequency * self.t
         return [
             self.amplitude * math.sin(w),
@@ -472,16 +846,24 @@ class DemoDevice:
         self.node.close()
 
     async def _sampling(self) -> None:
-        """Advances the virtual tick in real time (in batches, like an interrupt that catches up)."""
+        """Advances the virtual tick in real time (in batches, like an interrupt that catches up).
+
+        A batch catches up at most :data:`MAX_BATCH` seconds: on a host too slow for the cycle
+        (a loaded CI runner) the demo drops the rest instead of falling ever further behind,
+        which would starve the event loop and with it every service of the bus.
+        """
         last = time.monotonic()
         while True:
             await asyncio.sleep(0.005)
             now = time.monotonic()
+            last = max(last, now - MAX_BATCH)
             ticks = int((now - last) / self._tick_period_s)
-            last += ticks * self._tick_period_s
-            for _ in range(ticks):
+            for index in range(ticks):
                 self.t += self._tick_period_s
+                self.motor.receive(last + (index + 1) * self._tick_period_s)
+                self.motor.tick(self._tick_period_s, self.engaged)
                 self.capture.tick()
+            last += ticks * self._tick_period_s
             if self.capture.trigger_event is not None:
                 await self._publish_trigger()
 
@@ -499,14 +881,16 @@ class DemoDevice:
             await self._telemetry.publish(uavcan.primitive.array.Real32_1_0(values))
 
     async def _publish_commissioning(self) -> None:
-        """On every change, at 2 Hz in a run and at 0.5 Hz otherwise, like UNIMOC."""
-        status = self.startup.status()
+        """On every change, at 2 Hz in a run and at 0.5 Hz otherwise, like UNIMOC: the last procedure."""
+        self.identification.update()
+        status = self.identification.status() if self._identification_last else self.startup.status()
+        running = self.identification.running or self.startup.running
         fields = pycyphal.dsdl.to_builtin(status)
         now = time.monotonic()
         if fields == self._commissioning_last and now < self._commissioning_due:
             return
         self._commissioning_last = fields
-        self._commissioning_due = now + (0.5 if self.startup.running else 2.0)
+        self._commissioning_due = now + (0.5 if running else 2.0)
         await self._commissioning.publish(status)
 
     async def _publish_homing(self) -> None:
@@ -525,7 +909,8 @@ class DemoDevice:
 
     def _update_status(self) -> None:
         """The UNIMOC vendor status bits: power stage (0..2), engaged (3), E-stop latched (5)."""
-        code = (0x01 | 0x08) if self.engaged else (0x01 if self.startup.running else 0x00)
+        procedure = self.startup.running or self.identification.running
+        code = (0x01 | 0x08) if self.engaged else (0x01 if procedure else 0x00)
         if self.estopped:
             code |= 0x20
         self.node.heartbeat_publisher.vendor_specific_status_code = code
@@ -542,7 +927,8 @@ class DemoDevice:
             )
 
     async def _on_readiness(self, msg: Any, _: pycyphal.transport.TransferFrom) -> None:
-        if msg.value == ENGAGED and not self.estopped and not self.startup.running:
+        procedure = self.startup.running or self.identification.running
+        if msg.value == ENGAGED and not self.estopped and not procedure:
             self.readiness_deadline = time.monotonic() + 0.5
             await self._set_engaged(True, "readiness ENGAGED")
         else:
@@ -553,6 +939,7 @@ class DemoDevice:
         if request.command == 65531:
             self.estopped = True
             self.startup.abort(DemoStartup.FAULT_ESTOP)
+            self.identification.abort(DemoStartup.FAULT_ESTOP)
             self._update_status()
             await self._set_engaged(False, "emergency stop")
             return Status(status=Status.STATUS_SUCCESS)
@@ -578,11 +965,31 @@ class DemoDevice:
             self._homing_done_at = time.monotonic() + self.homing_time
             return Status(status=Status.STATUS_SUCCESS)
         if self.startup.handles(request.command):
-            status, output = self.startup.command(
-                int(request.command), request.parameter.tobytes().decode(errors="replace")
-            )
+            command = int(request.command)
+            parameter = request.parameter.tobytes().decode(errors="replace")
+            if command == DemoStartup.ABORT:
+                self.identification.abort()
+                status, output = self.startup.command(command, parameter)
+            elif command in (0x0201, 0x0205) or (
+                command == DemoStartup.CONTINUE and self.identification.running
+            ):
+                status, output = self.identification.command(command, parameter)
+                if command == 0x0201 and status == Status.STATUS_SUCCESS:
+                    self._identification_last = True
+            elif command == DemoStartup.START and self.identification.running:
+                status, output = Status.STATUS_BAD_STATE, "the identification runs"
+            else:
+                status, output = self.startup.command(command, parameter)
+                if command == DemoStartup.START and status == Status.STATUS_SUCCESS:
+                    self._identification_last = False
             return Status(status=status, output=output)
         return Status(status=Status.STATUS_BAD_COMMAND)
+
+    async def _on_current_setpoint(self, msg: Any, _: Any) -> None:
+        self.motor.on_current(float(msg.i_d), float(msg.i_q), time.monotonic())
+
+    async def _on_speed_setpoint(self, msg: Any, _: Any) -> None:
+        self.motor.on_speed(float(msg.radian_per_second), time.monotonic())
 
     async def _on_variables(self, request: Any, _: Any) -> Any:
         if request.index < len(self.capture.variables):

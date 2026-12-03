@@ -31,6 +31,14 @@ from cypilot.core.control import (
     recover,
 )
 from cypilot.core.homing import HomingError, HomingWatch, start_homing
+from cypilot.core.identification import (
+    MEASUREMENTS,
+    IdentificationError,
+    IdentificationState,
+    MotorIdentification,
+    ResultRow,
+    parse_measurements,
+)
 from cypilot.core.profiles import Profile, ProfileError
 from cypilot.core.registers import Register, RegisterError, parse_like
 from cypilot.core.scope import TRIGGER_MODES, Capture, CaptureRequest, ScopeClient, ScopeError
@@ -39,7 +47,13 @@ from cypilot.core.signals import Recorder, SignalError, sources, subscribe
 from cypilot.core.sim_control import SimControl, SimStatus, SimulationError
 from cypilot.core.startup import MOTOR_CONNECTED, StartupAid, StartupError, StartupState, abort_running
 from cypilot.core.transport import InterfaceError, find_adapters, parse_interfaces
+from cypilot.core.tuning import TuningError, design, present_bandwidths, read_values, write_gains
 from cypilot.dsdl import DsdlError, DsdlSource, ensure_dsdl
+
+
+class CommandFailed(RuntimeError):
+    """A node refused an ExecuteCommand (with its reason)."""
+
 
 COMMANDS = {
     "restart": 65535,
@@ -79,6 +93,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         ControlError,
         SimulationError,
         StartupError,
+        IdentificationError,
+        TuningError,
+        CommandFailed,
         HomingError,
         SignalError,
         ScopeError,
@@ -264,6 +281,42 @@ def _parser() -> argparse.ArgumentParser:
         "--step-timeout", type=float, default=60.0, help="seconds a step may measure (default 60)"
     )
     startup.set_defaults(handler=_cmd_startup)
+
+    identify = commands.add_parser(
+        "identify",
+        help="UNIMOC's motor identification (M1 to M5): its state and results, a run, an abort, or apply",
+    )
+    identify.add_argument("node", type=int)
+    identify.add_argument("action", nargs="?", choices=["status", "run", "abort", "apply"], default="status")
+    identify.add_argument(
+        "-m",
+        "--measurements",
+        default="M1,M2",
+        help="run: the measurements, e.g. M1,M2,M5,M4,M3 (default M1,M2; "
+        + "; ".join(f"{k} {v.lower()}" for k, v in MEASUREMENTS.items())
+        + ")",
+    )
+    identify.add_argument(
+        "--results", default="", help="apply: the results to apply, e.g. R,L_d,L_q,L (all: every valid one)"
+    )
+    identify.add_argument("--enable-hall", action="store_true", help="apply: switch the Hall fusion on")
+    identify.add_argument("--store", action="store_true", help="apply: store the settings afterwards")
+    identify.add_argument(
+        "--step-timeout", type=float, default=120.0, help="seconds a step may measure (default 120)"
+    )
+    identify.set_defaults(handler=_cmd_identify)
+
+    tune = commands.add_parser(
+        "tune", help="the gains of the current, speed and position loops: show them, or design them"
+    )
+    tune.add_argument("node", type=int)
+    tune.add_argument("action", nargs="?", choices=["show", "design"], default="show")
+    tune.add_argument("--current-bw", type=float, help="design: current bandwidth [rad/s]")
+    tune.add_argument("--speed-bw", type=float, help="design: speed bandwidth [rad/s]")
+    tune.add_argument("--position-bw", type=float, help="design: position bandwidth [rad/s]")
+    tune.add_argument("--write", action="store_true", help="design: write the gains (they act at once)")
+    tune.add_argument("--store", action="store_true", help="design: store the settings afterwards")
+    tune.set_defaults(handler=_cmd_tune)
 
     sim = commands.add_parser("sim", help="pause, run, advance or reset a simulated UNIMOC drive")
     sim.add_argument("node", type=int)
@@ -674,14 +727,14 @@ def _cmd_stop(args: argparse.Namespace) -> int:
             controller = Controller(session)
             await controller.stop_all(targets)
             await controller.close()
-            # A running startup aid ignores readiness (cypilot.core.startup); ABORT is a no-op elsewhere.
+            # A running startup aid or identification ignores readiness; ABORT is a no-op elsewhere.
             aborted = await abort_running(session.node, [t.node_id for t in targets])
             return [t.node_id for t in targets], aborted
 
     stopped, aborted = asyncio.run(run())
     text = "SLEEP sent to " + (", ".join(map(str, stopped)) or "no drive")
     if aborted:
-        text += "; startup aid ABORT sent to " + ", ".join(map(str, aborted))
+        text += "; commissioning ABORT (startup aid, identification) sent to " + ", ".join(map(str, aborted))
     _print(args, {"sleep_sent_to": stopped, "startup_abort_sent_to": aborted}, text)
     return 0
 
@@ -960,6 +1013,174 @@ def _cmd_startup(args: argparse.Namespace) -> int:
         text += "\nstore it with: cypilot-ctl command " + str(args.node) + " store"
     _print(args, data, text)
     return 0 if args.action != "run" or state.step_name == "DONE" else 1
+
+
+async def _identify_wizard(client: MotorIdentification, measurements: list[str], step_timeout: float) -> Any:
+    """Runs the identification at the terminal; aborts it on Ctrl+C, the end of the input or an error."""
+    state = await client.state()
+    if state.running or state.status.other_running:
+        raise IdentificationError(f"node {client.node_id} runs a commissioning procedure (abort it first)")
+    print("The motor may jerk once while it aligns; the drive must not be enabled.", file=sys.stderr)
+    try:
+        while True:
+            state = await _identify_once(client, measurements, step_timeout)
+            if state.step_name != "DONE" or "M4" not in measurements:
+                return state
+            turned = (await client.results()).get("turn_pole_pairs")
+            answer = await _ask(f"M4 turned {turned:g} pole pairs: did the shaft turn once? [yes/no] ")
+            if answer.strip() == "yes":
+                return state
+            pole_pairs = int(await _ask("The right pole pairs (unimoc.motor.pole_pairs): "))
+            await client.set_pole_pairs(pole_pairs)
+            measurements = ["M4"]
+            prompt = "Turn again (M4)? A new run clears the other results: apply them first [yes/no] "
+            if (await _ask(prompt)).strip() != "yes":
+                return await client.state()
+    finally:
+        if (await client.state()).running:
+            await client.abort()
+            print(f"identification of node {client.node_id} aborted (FAULT, outputs off)", file=sys.stderr)
+
+
+async def _identify_once(
+    client: MotorIdentification, measurements: list[str], step_timeout: float
+) -> IdentificationState:
+    state = await client.start(measurements)
+    shown = -1
+    while state.running:
+        if state.step != shown and not state.needs_shaft_free:
+            print(f"[{state.step_name}] {state.prompt}", file=sys.stderr)  # stdout: the result
+            shown = state.step
+        if state.needs_shaft_free:
+            answer = await _ask(state.prompt + " [yes/no] ")
+            if answer.strip() != "yes":
+                raise IdentificationError("the free shaft was not confirmed")
+            await client.confirm_shaft_free()
+        step = state.step
+
+        def moved(new: IdentificationState, step: int = step) -> bool:
+            return new.step != step or new.needs_shaft_free or not new.running
+
+        try:
+            state = await client.wait(moved, timeout=step_timeout)
+        except IdentificationError:
+            raise IdentificationError(
+                f"{state.step_name} did not finish within {step_timeout} s (see the drive's log)"
+            ) from None
+    return state
+
+
+def _rows_text(rows: list[ResultRow]) -> str:
+    lines = []
+    for row in rows:
+        if row.value is None:
+            continue
+        present = "" if row.present is None else f"  (setting {row.present:.5g}"
+        if row.change is not None:
+            present += f", {row.change:+.1%}"
+        present += ")" if present else ""
+        check = {True: "  ok", False: "  CHECK FAILED", None: ""}[row.check]
+        lines.append(f"  {row.spec.name:16} {row.value:.5g} {row.spec.unit}{present}{check}")
+    return "\n".join(lines)
+
+
+def _cmd_identify(args: argparse.Namespace) -> int:
+    measurements = parse_measurements(args.measurements)
+
+    async def run() -> tuple[IdentificationState, list[ResultRow], dict[str, float]]:
+        async with _session(args) as session:
+            await session.wait_for_node(args.node)
+            client = MotorIdentification(session.node, args.node)
+            applied: dict[str, float] = {}
+            try:
+                if args.action == "run":
+                    state = await _identify_wizard(client, measurements, args.step_timeout)
+                elif args.action == "abort":
+                    await client.abort()
+                    state = await client.wait(lambda new: not new.running)
+                elif args.action == "apply":
+                    rows = await client.review()
+                    names = [part.strip() for part in args.results.split(",") if part.strip()]
+                    if names == ["all"]:
+                        names = [row.spec.name for row in rows if row.applicable]
+                    if not names:
+                        raise ValueError("name the results to apply with --results (or --results all)")
+                    applied = await client.apply(names, enable_hall=args.enable_hall)
+                    if args.store:
+                        await _store(session, args.node)
+                    state = await client.state()
+                else:
+                    state = await client.state()
+                rows = [] if state.running else await client.review()
+                return state, rows, applied
+            finally:
+                client.close()
+
+    state, rows, applied = asyncio.run(run())
+    data = state.json() | {"node": args.node, "results": [row.json() for row in rows], "applied": applied}
+    text = f"{state.step_name} ({state.state_name}): {state.prompt}"
+    passed = [name for name, ok in data["passed"].items() if ok]
+    if passed:
+        text += "\npassed: " + ", ".join(passed)
+    if any(row.value is not None for row in rows):
+        text += "\nresults:\n" + _rows_text(rows)
+    if applied:
+        text += "\napplied: " + ", ".join(f"{k} = {v:.5g}" for k, v in applied.items())
+        if not args.store:
+            text += f"\nstore them with: cypilot-ctl command {args.node} store"
+    elif rows and args.action != "apply":
+        text += f"\napply with: cypilot-ctl identify {args.node} apply --results R,L_d,... (or all)"
+    _print(args, data, text)
+    return 0 if args.action != "run" or state.step_name == "DONE" else 1
+
+
+async def _store(session: Session, node_id: int) -> None:
+    """STORE_PERSISTENT_STATES; raises with the drive's reason (it refuses while engaged)."""
+    status, output = await call_command(session.node, node_id, COMMANDS["store"], "", 2.0)
+    if status != 0:
+        raise CommandFailed(f"node {node_id} did not store: {output or status}")
+
+
+def _cmd_tune(args: argparse.Namespace) -> int:
+    async def run() -> dict[str, Any]:
+        async with _session(args) as session:
+            await session.wait_for_node(args.node)
+            registers = session.registers(args.node)
+            try:
+                values = await read_values(registers)
+                result: dict[str, Any] = {"values": values, "bandwidths": present_bandwidths(values)}
+                if args.action == "design":
+                    found = design(
+                        values, current=args.current_bw, speed=args.speed_bw, position=args.position_bw
+                    )
+                    if not found.gains:
+                        raise ValueError("name a bandwidth: --current-bw, --speed-bw or --position-bw")
+                    result["design"] = found.json()
+                    if args.write:
+                        result["written"] = await write_gains(registers, found.gains)
+                        if args.store:
+                            await _store(session, args.node)
+                            result["stored"] = True
+                return result
+            finally:
+                registers.close()
+
+    result = asyncio.run(run())
+    values = result["values"]
+    lines = [f"{name} = {value:.5g}" for name, value in values.items() if value is not None]
+    lines.append(
+        "bandwidths [rad/s]: "
+        + ", ".join(f"{k} {v:.4g}" for k, v in result["bandwidths"].items() if v is not None)
+    )
+    if "design" in result:
+        lines.append("designed:")
+        for name, value in result["design"]["gains"].items():
+            present = values.get(name)
+            lines.append(f"  {name} = {value:.5g}" + (f" (now {present:.5g})" if present is not None else ""))
+        lines += [f"warning: {text}" for text in result["design"]["warnings"]]
+        lines.append("written" if "written" in result else "not written (--write: they act at once)")
+    _print(args, {"node": args.node, **result}, "\n".join(lines))
+    return 0
 
 
 def _cmd_dsdl(args: argparse.Namespace) -> int:

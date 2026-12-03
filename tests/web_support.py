@@ -53,6 +53,13 @@ class WebServer:
         self.server.should_exit = True
         self.thread.join(timeout=10)
 
+    def get(self, path: str) -> Any:
+        import httpx
+
+        response = httpx.get(self.url + path, timeout=30)
+        response.raise_for_status()
+        return response.json()
+
     def post(self, path: str, body: Any = None) -> Any:
         import httpx
 

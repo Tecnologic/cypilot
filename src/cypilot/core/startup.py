@@ -110,7 +110,9 @@ NEEDS = (None, "vdc", "current", MOTOR_CONNECTED, "shaft-free", "one-turn")
 """``needs`` of the status message by number: a reading (SET_READING) or a confirmation (CONTINUE)."""
 FAULTS = ("", "aborted", "emergency stop", "overcurrent", "trip", "enable lost", "apply failed")
 """``fault`` of the status message by number."""
-PROCEDURE_STARTUP_AID = 1
+PROCEDURE_NONE, PROCEDURE_STARTUP_AID, PROCEDURE_IDENTIFICATION = 0, 1, 2
+PROCEDURES = ("", "startup aid", "identification")
+"""``procedure`` of the status message by number: one status message for both procedures."""
 
 PROMPTS = {
     "PWM_DISABLE": "50 % duty on all phases, no motor connected. Check the gate-driver outputs with a scope.",
@@ -152,6 +154,15 @@ class StartupState:
     failed_bits: int = 0
     fault: int = 0
     procedure: int = PROCEDURE_STARTUP_AID
+    counter: int = 0
+    other_running: bool = False
+    """The drive runs the other procedure (the drive runs one at a time)."""
+
+    @property
+    def procedure_name(self) -> str:
+        if 0 <= self.procedure < len(PROCEDURES):
+            return PROCEDURES[self.procedure]
+        return f"procedure {self.procedure}"
 
     @property
     def running(self) -> bool:
@@ -212,7 +223,14 @@ class StartupState:
             failed_bits=int(message.failed),
             fault=int(message.fault),
             procedure=int(message.procedure),
+            counter=int(message.counter),
         )
+
+    def idle_for(self, procedure: int) -> StartupState:
+        """This status as ``procedure`` sees it: idle while the drive runs (or last ran) another one."""
+        if self.procedure in (procedure, PROCEDURE_NONE):
+            return self
+        return StartupState(IDLE, 0, procedure=self.procedure, other_running=self.running)
 
     def json(self) -> dict[str, Any]:
         steps = [i for i, name in enumerate(STEPS) if name in PROMPTS and i not in (DONE, FAULT)]
@@ -230,6 +248,7 @@ class StartupState:
             "passed": {STEPS[i]: self.passed(i) for i in steps},
             "failed": {STEPS[i]: self.failed(i) for i in steps if self.failed(i)},
             "fault": self.fault_name,
+            "other": PROCEDURES[PROCEDURE_IDENTIFICATION] if self.other_running else None,
         }
 
 
@@ -315,12 +334,18 @@ class StatusWatch:
         self._subscribers.clear()
 
 
-class StartupAid:
-    """The startup aid of one drive, on a running pycyphal node.
+class CommissioningClient:
+    """The commissioning interface of one drive: the commands and its status, on a running pycyphal node.
 
-    ``watch``: a shared :class:`StatusWatch` (the web hub has one); else the
-    aid subscribes by itself.
+    The startup aid and the motor identification share the status message and
+    the abort; :class:`StartupAid` and
+    :class:`cypilot.core.identification.MotorIdentification` add their
+    procedure. ``watch``: a shared :class:`StatusWatch` (the web hub has one);
+    else the client subscribes by itself.
     """
+
+    procedure = PROCEDURE_NONE
+    error: type[RuntimeError] = StartupError
 
     def __init__(
         self, node: Any, node_id: int, timeout: float = 1.0, watch: StatusWatch | None = None
@@ -345,28 +370,78 @@ class StartupAid:
         try:
             register = await self._registers.read(STATUS_ID)
         except RegisterError as error:
-            raise StartupError(f"node {self.node_id}: {STATUS_ID}: {error}") from error
+            raise self.error(f"node {self.node_id}: {STATUS_ID}: {error}") from error
         content = register.value.content
         if register.value.kind == "empty" or not isinstance(content, list) or not content:
-            raise StartupError(f"node {self.node_id} has no startup aid (no {STATUS_ID})")
+            raise self.error(f"node {self.node_id} has no commissioning interface (no {STATUS_ID})")
         subject = int(content[0])
         if subject > 8191:
-            raise StartupError(f"node {self.node_id} does not publish its commissioning status ({STATUS_ID})")
+            raise self.error(f"node {self.node_id} does not publish its commissioning status ({STATUS_ID})")
         self._watch.watch(subject)
         self._subject = subject
 
-    async def state(self, timeout: float = STATUS_TIMEOUT) -> StartupState:
-        """The latest status; waits for the first one."""
+    async def status(self, timeout: float = STATUS_TIMEOUT) -> StartupState:
+        """The latest status message, whatever its procedure; waits for the first one."""
         await self.subscribe()
         latest = self._watch.latest(self.node_id)
-        return latest if latest is not None else await self._watch.wait(self.node_id, timeout=timeout)
+        if latest is not None:
+            return latest
+        try:
+            return await self._watch.wait(self.node_id, timeout=timeout)
+        except StartupError as error:
+            raise self.error(str(error)) from None
+
+    async def _wait_raw(
+        self, predicate: Callable[[StartupState], bool], timeout: float, since: float | None = None
+    ) -> StartupState:
+        await self.subscribe()
+        try:
+            return await self._watch.wait(self.node_id, predicate, timeout, since)
+        except StartupError as error:
+            raise self.error(str(error)) from None
+
+    async def abort(self) -> None:
+        """ABORT: ends the running procedure (FAULT, outputs off); a no-op unless one runs."""
+        with contextlib.suppress(StartupError):  # the abort goes out without the status, too
+            await self.subscribe()
+        since = time.monotonic()
+        await self._command(COMMAND_ABORT, refused="refused the abort")
+        if self._subject is not None:  # the status follows within a spin of the drive
+            with contextlib.suppress(StartupError):
+                await self._watch.wait(
+                    self.node_id, lambda state: not state.running, timeout=1.0, since=since
+                )
+
+    async def _execute(self, command: int, parameter: str = "") -> tuple[int, str]:
+        """The status and the output of a command, without judging them."""
+        try:
+            return await _call(self._node, self.node_id, command, parameter, self._timeout)
+        except TimeoutError as error:
+            raise self.error(str(error)) from error
+
+    async def _command(self, command: int, parameter: str = "", *, refused: str) -> str:
+        status, output = await self._execute(command, parameter)
+        if status != STATUS_SUCCESS:
+            reason = output or f"status {status}"
+            raise self.error(f"node {self.node_id} {refused}: {reason}")
+        return output
+
+
+class StartupAid(CommissioningClient):
+    """The startup aid of one drive, on a running pycyphal node."""
+
+    procedure = PROCEDURE_STARTUP_AID
+
+    async def state(self, timeout: float = STATUS_TIMEOUT) -> StartupState:
+        """The latest status of the aid (idle while the identification runs); waits for the first one."""
+        return (await self.status(timeout)).idle_for(PROCEDURE_STARTUP_AID)
 
     async def wait(
         self, predicate: Callable[[StartupState], bool], timeout: float = STATUS_TIMEOUT
     ) -> StartupState:
         """The first status that holds ``predicate``."""
-        await self.subscribe()
-        return await self._watch.wait(self.node_id, predicate, timeout)
+        raw = await self._wait_raw(lambda state: predicate(state.idle_for(PROCEDURE_STARTUP_AID)), timeout)
+        return raw.idle_for(PROCEDURE_STARTUP_AID)
 
     async def calibration(self) -> dict[str, float]:
         """The calibration registers (offsets [A], gain corrections), as the drive applied them at DONE."""
@@ -377,7 +452,7 @@ class StartupAid:
         """Starts a run from IDLE, DONE or FAULT; the drive releases its outputs at neutral duty."""
         await self.subscribe()
         await self._command(COMMAND_START, refused="refused to start the startup aid")
-        return await self._watch.wait(self.node_id, lambda state: state.running)
+        return await self.wait(lambda state: state.running)
 
     async def next_step(self, *, motor_connected: bool = False) -> StartupState:
         """Continues with the next step once the present one has measured; the state before.
@@ -393,46 +468,32 @@ class StartupAid:
         if state.needs == MOTOR_CONNECTED and not motor_connected:
             raise StartupError("phase 2 puts voltage on the motor: confirm that the motor is connected")
         parameter = MOTOR_CONNECTED if state.needs == MOTOR_CONNECTED else ""
-        since = time.monotonic()
         await self._command(COMMAND_CONTINUE, parameter, refused="did not continue")
+        since = time.monotonic()  # after the answer: a status sent before it shows the old step
         with contextlib.suppress(StartupError):  # the status follows within a spin of the drive
             await self._watch.wait(self.node_id, lambda new: new != state, timeout=1.0, since=since)
         return state
 
-    async def abort(self) -> None:
-        """Aborts a run: FAULT, outputs off. A no-op unless a run is active."""
-        with contextlib.suppress(StartupError):  # the abort goes out without the status, too
-            await self.subscribe()
-        since = time.monotonic()
-        await self._command(COMMAND_ABORT, refused="refused the abort")
-        if self._subject is not None:  # the status follows within a spin of the drive
-            with contextlib.suppress(StartupError):
-                await self._watch.wait(
-                    self.node_id, lambda state: not state.running, timeout=1.0, since=since
-                )
-
     async def set_reading(self, *, current: float | None = None, vdc: float | None = None) -> StartupState:
         """Enters the readings of the clamp meter [A] and of the multimeter [V]."""
         await self.subscribe()
-        since = time.monotonic()
         for name, value in (("current", current), ("vdc", vdc)):
             if value is not None:
                 await self._command(
                     COMMAND_SET_READING, f"{name}={float(value):g}", refused="refused the reading"
                 )
-        with contextlib.suppress(StartupError):
-            return await self._watch.wait(self.node_id, timeout=0.6, since=since)  # 2 Hz in a run
-        return await self.state()
+        given = {name for name, value in (("current", current), ("vdc", vdc)) if value is not None}
 
-    async def _command(self, command: int, parameter: str = "", *, refused: str) -> str:
-        try:
-            status, output = await _call(self._node, self.node_id, command, parameter, self._timeout)
-        except TimeoutError as error:
-            raise StartupError(str(error)) from error
-        if status != STATUS_SUCCESS:
-            reason = output or f"status {status}"
-            raise StartupError(f"node {self.node_id} {refused}: {reason}")
-        return output
+        def taken(state: StartupState) -> bool:
+            # A status published before the drive took the reading can arrive after its answer
+            # (a slow host): it still needs the reading, the first one after it does not.
+            return state.needs not in given
+
+        since = time.monotonic()
+        with contextlib.suppress(StartupError):
+            state = await self._watch.wait(self.node_id, taken, timeout=1.2, since=since)  # 2 Hz in a run
+            return state.idle_for(PROCEDURE_STARTUP_AID)
+        return await self.state()
 
 
 async def abort_running(node: Any, node_ids: Iterable[int], timeout: float = 0.5) -> list[int]:

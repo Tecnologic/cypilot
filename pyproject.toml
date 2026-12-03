@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cypilot"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "Operator web app and CLI for UNIMOC drives and other Cyphal nodes"
 readme = "README.md"
 license = "Apache-2.0"

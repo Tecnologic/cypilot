@@ -37,6 +37,7 @@ from cypilot import __version__
 from cypilot.core.control import ControlError, SetpointMode, find_target, recover
 from cypilot.core.homing import HomingError
 from cypilot.core.hub import BusConfig, BusHub, NotConnected, NotOperator
+from cypilot.core.identification import MEASUREMENTS, ROTATING, IdentificationError
 from cypilot.core.registers import Register, RegisterError, RegisterValue, parse_like
 from cypilot.core.runs import RunError, replay_json
 from cypilot.core.scope import CaptureRequest, ScopeError
@@ -46,6 +47,15 @@ from cypilot.core.sim_control import SimControl, SimulationError
 from cypilot.core.startup import DONE, StartupError
 from cypilot.core.subjects import jsonable
 from cypilot.core.transport import InterfaceError, find_adapters
+from cypilot.core.tuning import (
+    LOOPS,
+    TuningError,
+    design,
+    present_bandwidths,
+    read_values,
+    step_test,
+    write_gains,
+)
 from cypilot.wifi import Wifi, WifiError
 
 _logger = logging.getLogger(__name__)
@@ -125,6 +135,43 @@ class StartupRequest(BaseModel):
     """The multimeter reading of DC_LINK_VOLTAGE_CHECK [V]."""
     motor_connected: bool = False
     """The confirmation that continues from CONNECT_MOTOR into phase 2."""
+
+
+class IdentificationRequest(BaseModel):
+    action: str
+    """``start``, ``continue``, ``abort``, ``apply`` or ``pole-pairs``."""
+    measurements: list[str] = Field(default_factory=list)
+    """``start``: ``M1`` .. ``M5`` (empty: M1 and M2)."""
+    shaft_free: bool = False
+    """``continue``: the operator confirms that the shaft turns freely."""
+    names: list[str] = Field(default_factory=list)
+    """``apply``: the approved results (``R``, ``L_d``, ``hall_offset``, ...)."""
+    enable_hall: bool = False
+    """``apply``: switch the Hall fusion on with the Hall offset."""
+    store: bool = False
+    """``apply``: STORE_PERSISTENT_STATES afterwards."""
+    pole_pairs: int | None = Field(None, ge=1, le=255)
+    """``pole-pairs``: the corrected pole pairs after an M4 turn that was not one revolution."""
+
+
+class DesignRequest(BaseModel):
+    current: float | None = Field(None, gt=0.0, le=1e5)
+    """Current bandwidth [rad/s]."""
+    speed: float | None = Field(None, gt=0.0, le=1e4)
+    position: float | None = Field(None, gt=0.0, le=1e4)
+
+
+class GainsRequest(BaseModel):
+    gains: dict[str, float]
+    store: bool = False
+
+
+class StepRequest(BaseModel):
+    loop: str
+    """``current_d``, ``current_q`` or ``speed``."""
+    amplitude: float = Field(..., ge=-1000.0, le=1000.0)
+    offset: float = Field(0.0, ge=-1000.0, le=1000.0)
+    duration: float | None = Field(None, gt=0.0, le=10.0)
 
 
 class SimRequest(BaseModel):
@@ -289,6 +336,8 @@ def create_app(hub: BusHub, *, pin: str | None = None, wifi: Wifi | None = None)
     @app.exception_handler(SignalError)
     @app.exception_handler(SimulationError)
     @app.exception_handler(StartupError)
+    @app.exception_handler(IdentificationError)
+    @app.exception_handler(TuningError)
     @app.exception_handler(HomingError)
     @app.exception_handler(InterfaceError)
     @app.exception_handler(ValueError)
@@ -576,6 +625,144 @@ def create_app(hub: BusHub, *, pin: str | None = None, wifi: Wifi | None = None)
         finally:
             aid.close()
         return state.json() | {"node_id": node_id}
+
+    # --- Motor identification ------------------------------------------------------
+
+    @api.get("/nodes/{node_id}/identification")
+    async def identification_state(node_id: int) -> dict[str, Any]:
+        """The status of the identification and, unless it runs, the results next to the settings."""
+        known(node_id)
+        client = hub.identification(node_id)
+        try:
+            state = await client.state()
+            rows = [] if state.running else await client.review()
+            settings = await client.settings()
+        finally:
+            client.close()
+        return state.json() | {
+            "node_id": node_id,
+            "measurements": MEASUREMENTS,
+            "rotating": list(ROTATING),
+            "results": [row.json() for row in rows],
+            "pole_pairs": settings.get("unimoc.motor.pole_pairs"),
+            "current_limit": settings.get("unimoc.motor.limits.i_max"),
+        }
+
+    @api.post("/nodes/{node_id}/identification")
+    async def identification_action(
+        node_id: int, body: IdentificationRequest, request: Request
+    ) -> dict[str, Any]:
+        """The motor identification; the operator only, but the abort (stopping is never locked)."""
+        if body.action != "abort":
+            hub.require_operator(client_of(request))
+        known(node_id)
+        client = hub.identification(node_id)
+        extra: dict[str, Any] = {}
+        try:
+            if body.action == "start":
+                await client.start(body.measurements)
+                hub.startup_started(node_id)
+            elif body.action == "continue":
+                if not body.shaft_free:
+                    raise HTTPException(400, "confirm that the shaft turns freely (shaft_free)")
+                await client.confirm_shaft_free()
+            elif body.action == "abort":
+                await client.abort()
+            elif body.action == "apply":
+                extra["applied"] = await client.apply(body.names, enable_hall=body.enable_hall)
+                if body.store:
+                    extra["stored"] = await store(node_id)
+            elif body.action == "pole-pairs":
+                if body.pole_pairs is None:
+                    raise HTTPException(400, "name the pole pairs")
+                extra["pole_pairs"] = await client.set_pole_pairs(body.pole_pairs)
+            else:
+                raise HTTPException(400, f"unknown identification action {body.action!r}")
+            state = await client.state()
+        finally:
+            client.close()
+        return state.json() | {"node_id": node_id} | extra
+
+    async def store(node_id: int) -> bool:
+        """STORE_PERSISTENT_STATES; raises with the drive's reason (refused while engaged)."""
+        status, output = await call_command(hub.require_session().node, node_id, COMMANDS["store"], "", 2.0)
+        if status != 0:
+            reason = output or COMMAND_STATUS.get(status, str(status))
+            raise HTTPException(409, f"node {node_id} did not store: {reason}")
+        return True
+
+    # --- Controller tuning ---------------------------------------------------------
+
+    @api.get("/nodes/{node_id}/tuning")
+    async def tuning_state(node_id: int) -> dict[str, Any]:
+        """The loop gains and the motor data, with the bandwidths the present gains give."""
+        known(node_id)
+        client = hub.require_session().registers(node_id)
+        try:
+            values = await read_values(client)
+        finally:
+            client.close()
+        return {
+            "node_id": node_id,
+            "values": values,
+            "bandwidths": present_bandwidths(values),
+            "loops": LOOPS,
+        }
+
+    @api.post("/nodes/{node_id}/tuning/design")
+    async def tuning_design(node_id: int, body: DesignRequest) -> dict[str, Any]:
+        """Gains for the given bandwidths from the motor data of the node; writes nothing."""
+        known(node_id)
+        client = hub.require_session().registers(node_id)
+        try:
+            values = await read_values(client)
+        finally:
+            client.close()
+        result = design(values, current=body.current, speed=body.speed, position=body.position)
+        return result.json() | {
+            "node_id": node_id,
+            "present": {name: values.get(name) for name in result.gains},
+        }
+
+    @api.put("/nodes/{node_id}/tuning")
+    async def tuning_write(node_id: int, body: GainsRequest, request: Request) -> dict[str, Any]:
+        """Writes loop gains (they take effect at once, also while engaged); optionally stores."""
+        hub.require_operator(client_of(request))
+        known(node_id)
+        client = hub.require_session().registers(node_id)
+        try:
+            written = await write_gains(client, body.gains)
+        finally:
+            client.close()
+        result: dict[str, Any] = {"node_id": node_id, "written": written}
+        if body.store:
+            result["stored"] = await store(node_id)
+        return result
+
+    @api.post("/nodes/{node_id}/tuning/step")
+    async def tuning_step(node_id: int, body: StepRequest, request: Request) -> dict[str, Any]:
+        """A step test on the enabled drive: the operator only; the lease keeps the drive enabled."""
+        controller = hub.require_operator(client_of(request))
+        known(node_id)
+        session = hub.require_session()
+        assert hub.scope is not None
+        target = controller.known.get(node_id) or await find_target(session, node_id)
+        client = session.registers(node_id)
+        try:
+            pole_pairs = (await read_values(client)).get("unimoc.motor.pole_pairs") or 1
+        finally:
+            client.close()
+        result = await step_test(
+            controller,
+            hub.scope,
+            target,
+            body.loop,
+            body.amplitude,
+            offset=body.offset,
+            pole_pairs=int(pole_pairs),
+            duration=body.duration,
+        )
+        return result.json()
 
     # --- Simulation ----------------------------------------------------------------
 

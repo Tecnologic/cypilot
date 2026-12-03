@@ -120,12 +120,14 @@ async def start_homing(
     if subject is None:
         raise HomingError(f"node {node_id} has no homing ({HOMING_STATE_ID})")
     watch.watch(subject)
-    since = time.monotonic()
     try:
         status, output = await call_command(node, node_id, COMMAND_START_HOMING, "", timeout)
     except TimeoutError as error:
         raise HomingError(str(error)) from error
     if status != STATUS_SUCCESS:
         raise HomingError(f"node {node_id} refused homing: {output or f'status {status}'}")
-    # The run may end before the first message (a shaft at the stop); any state after the start counts.
+    # Only a state received after the answer: one published before it (the 0.5 Hz repeat of the
+    # last run's DONE) would pass for this run. The run may end before its first message (a
+    # shaft at the stop); any state after the answer counts.
+    since = time.monotonic()
     return await watch.wait(node_id, lambda state: state.name != "idle", since=since)

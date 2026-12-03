@@ -28,7 +28,8 @@ def test_enable_a_current_setpoint_the_registers_and_the_clock(browser: Any, sim
         page = browser.new_page(viewport={"width": 1280, "height": 900})
         page.goto(web.url)
         page.wait_for_selector(f"[data-node='{DRIVE}']", timeout=30000)
-        assert "disabled" in page.inner_text(f"[data-node='{DRIVE}'] .chips")
+        # The chips render a tick after the card: wait for them rather than read them at once.
+        page.wait_for_selector(f"[data-node='{DRIVE}'] .chips:has-text('disabled')", timeout=10000)
 
         page.click("text=Take control")
         page.click("nav.views button[data-view='control']")

@@ -111,6 +111,7 @@ second UI):
 | Nodes | Node cards with the status chips (engaged, tripped, E-stop latched, settings pending, local control, offline), health, mode, uptime; the cart view of four drives and the VDC as a layout of the same cards | cypilot + cymon roadmap |
 | Registers | Tree by prefix, filter, units, limits and help from the description file, write with check, store, profiles | cypilot + F2 |
 | Control | Enable, disable, setpoint with ramp, recover, per drive and for all; only for the operator | cypilot |
+| Commissioning | Three steps of a UNIMOC drive: the startup aid, the motor identification (review and apply), the controller (gain design, step tests) | cypilot, UNIMOC v0.5.0 |
 | Plots | Channels of any nodes on one time axis (uPlot), window, pause, markers, export; replay of a run | cypilot G4 + cymon monitor |
 | Scope | cymon captures, several nodes on one trigger, overlay, CSV | cymon + G5 |
 | Monitor, Publish | Any subject and type, generic publications with a lease (expert mode) | cymon |
@@ -140,9 +141,12 @@ the same rules hold, moved to the server:
   drives within the lease time: the server publishes SLEEP, ramps the
   setpoints to zero and drops the lease. This replaces the Qt UI watchdog;
   `core.control`'s watchdog is fed by the lease instead of a Qt timer.
-- **The startup aid** of a drive (plan section 7.7) owns its outputs without
-  readiness: the server aborts the operator's runs when the lease lapses, is
-  released or the operator leaves, and stop all aborts it on every drive.
+- **The startup aid and the motor identification** of a drive (plan sections
+  7.7 and 7.8) own the outputs without readiness: the server aborts the
+  operator's runs when the lease lapses, is released or the operator leaves,
+  and stop all aborts them on every drive (one ABORT ends either).
+- **A step test** (plan section 7.9) runs only on a drive the operator has
+  enabled, holds it by the same lease, and returns to the setpoint before.
 - **Wi-Fi jitter** can drop a lease that was fine. That is the safe side; the
   UI shows "lease lost" and needs a new Enable. The lease time is a trade-off
   the run log records.
