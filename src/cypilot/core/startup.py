@@ -468,8 +468,8 @@ class StartupAid(CommissioningClient):
         if state.needs == MOTOR_CONNECTED and not motor_connected:
             raise StartupError("phase 2 puts voltage on the motor: confirm that the motor is connected")
         parameter = MOTOR_CONNECTED if state.needs == MOTOR_CONNECTED else ""
-        since = time.monotonic()
         await self._command(COMMAND_CONTINUE, parameter, refused="did not continue")
+        since = time.monotonic()  # after the answer: a status sent before it shows the old step
         with contextlib.suppress(StartupError):  # the status follows within a spin of the drive
             await self._watch.wait(self.node_id, lambda new: new != state, timeout=1.0, since=since)
         return state
@@ -477,12 +477,12 @@ class StartupAid(CommissioningClient):
     async def set_reading(self, *, current: float | None = None, vdc: float | None = None) -> StartupState:
         """Enters the readings of the clamp meter [A] and of the multimeter [V]."""
         await self.subscribe()
-        since = time.monotonic()
         for name, value in (("current", current), ("vdc", vdc)):
             if value is not None:
                 await self._command(
                     COMMAND_SET_READING, f"{name}={float(value):g}", refused="refused the reading"
                 )
+        since = time.monotonic()  # after the answers: a status sent before them still needs the reading
         with contextlib.suppress(StartupError):
             state = await self._watch.wait(self.node_id, timeout=0.6, since=since)  # 2 Hz in a run
             return state.idle_for(PROCEDURE_STARTUP_AID)
