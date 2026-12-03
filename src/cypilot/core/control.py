@@ -181,7 +181,7 @@ class Controller:
             Chip.TRIPPED: "a trip is latched; recover it (STANDBY) first",
             Chip.FAULT: "the power stage reports a fault; recover it first",
             Chip.BLOCKED: "the external enable is missing (E-stop loop open)",
-            Chip.LOCAL_CONTROL: "the drive is under local control (e-bike); it engages by itself",
+            Chip.LOCAL_CONTROL: "the accelerator has the drive (local control), not the bus readiness",
         }
         for chip in node.chips:
             if chip in refusals:

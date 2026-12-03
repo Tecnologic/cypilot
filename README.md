@@ -46,7 +46,7 @@ use another UNIMOC version, set `CYPILOT_UNIMOC` to a git ref of the UNIMOC
 repository, or to the path of a local `unimoc` checkout in its west workspace:
 
 ```sh
-export CYPILOT_UNIMOC=v0.5.0                      # a UNIMOC release (default)
+export CYPILOT_UNIMOC=v0.5.2                      # a UNIMOC release (default)
 export CYPILOT_DSDL=~/vdc/dsdl/vdc                # extra root namespaces of other projects (os.pathsep list)
 export CYPILOT_UNIMOC=~/unimoc-ws/unimoc          # a local west workspace
 cypilot-ctl dsdl                                  # fetch and compile now
@@ -251,7 +251,7 @@ Within that:
   latched until a restart.
 - **Login:** beyond this computer (`--host 0.0.0.0`) the app needs a PIN.
 - Enabling is refused, with the reason, while an E-stop or trip is latched,
-  the external enable is missing, the drive is under local control (e-bike), or
+  the external enable is missing, the accelerator has the drive (local control), or
   another node (a VDC) publishes on the drive's readiness subject.
 - **Recover** acknowledges a latched trip with `STANDBY`, or restarts a drive
   whose emergency stop is latched (allow the restart first).

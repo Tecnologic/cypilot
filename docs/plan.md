@@ -170,7 +170,7 @@ one whose uptime went backwards (restart), the core runs:
 | Scope | the five `uavcan.srv.cymon_*.id` registers enabled and served | Scope, multi-node capture |
 | Simulation | registers `unimoc.sim.*` | Pause, advance, reset, virtual clock |
 | Startup aid | register `uavcan.pub.commissioning.id` | Hardware bring-up panel (section 7.7) |
-| Local control (e-bike, PR #29) | vendor status bit 7 (section 6) | No engage button: the drive engages by itself; STANDBY and SLEEP stay |
+| Local control (the accelerator) | vendor status bit 7 (section 6) | No engage button: the drive engages by itself; STANDBY and SLEEP stay |
 | VDC, BMS | publishes `unimoc.cart.WheelCommand` or `unimoc.cart.BatteryStatus` | Cart overview, battery panel (when these nodes exist) |
 | Log | publishes `uavcan.diagnostic.Record` | Log view with node filter |
 
@@ -254,7 +254,7 @@ in `DriveNode::UpdateStatus()`, bits 4 to 7 are new):
 | 4 | Trip latched (overcurrent or overvoltage), cleared by `STANDBY` |
 | 5 | Emergency stop latched, cleared by a restart |
 | 6 | Settings pending (`unimoc.settings.pending`) |
-| 7 | Local control: the node engages by itself (e-bike, PR #29) |
+| 7 | Local control: the accelerator has the drive, not the bus readiness (UNIMOC v0.5.2; before: the e-bike) |
 
 With them the heartbeat alone gives the full status of any UNIMOC node, also
 without `DriveStatus` or `Telemetry` enabled. A non-drive application (VDC,
@@ -421,7 +421,7 @@ like stop all.
 
 ### 7.8 Motor identification
 
-UNIMOC v0.5.0 (`DEFAULT_UNIMOC_REF`) measures the motor on the commissioning
+UNIMOC v0.5.0 measures the motor (cypilot follows v0.5.2, `DEFAULT_UNIMOC_REF`) on the commissioning
 interface of the startup aid (its `docs/motor_identification_plan.md` and
 `docs/bring_up_guide.md`, "Motor Identification"): START_IDENTIFICATION
 (0x0201) with the measurements, CONTINUE `shaft-free` once before the motor
@@ -452,16 +452,18 @@ Commissioning view and `cypilot-ctl identify NODE [status|run|abort|apply]`:
   results: apply them first).
 - The review sets each result next to the present setting with the change
   and UNIMOC's checks; only values whose check holds can be approved. Apply
-  writes the approved values into their settings register by register
-  (UNIMOC's APPLY_IDENTIFICATION is still reserved), refused while a
-  procedure runs; Store keeps them. The Hall fusion can be switched on with
-  the Hall offset.
+  sends APPLY_IDENTIFICATION (0x0205, UNIMOC v0.5.1) with the approved names
+  (`R`, `dead_time`, `L_d`, `L_q`, `L`, `flux_pm`, `hall` for the Hall offset
+  and map together): one validated transaction in the drive, refused while a
+  procedure runs or for a result that has not passed, with its reason. A
+  drive of v0.5.0 answers BAD_COMMAND and gets the settings registers written
+  one by one. Store keeps them. The Hall fusion can be switched on with the
+  Hall offset.
 - Safety as the startup aid: one procedure at a time (the drive refuses the
   other, and each panel says why), aborted with the lease, by stop all and
   by the E-stop; the abort is open to every client.
 
-Open, with UNIMOC: M6 (inertia and friction), the derived gains (I6) and
-APPLY_IDENTIFICATION, then the profile of a motor type copied to the other
+Open, with UNIMOC: M6 (inertia and friction) and the derived gains (I6), then the profile of a motor type copied to the other
 drives (the profiles of section 5 already copy the applied settings).
 
 ### 7.9 Controller commissioning

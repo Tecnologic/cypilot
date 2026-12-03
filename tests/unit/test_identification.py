@@ -150,3 +150,30 @@ def test_abort_ends_the_identification_like_the_startup_aid(dsdl: Path) -> None:
                 client.close()
 
     run(body())
+
+
+def test_apply_takes_the_command_of_the_drive_or_writes_the_registers_on_v0_5_0(dsdl: Path) -> None:
+    async def body() -> None:
+        async with demo_bus() as (session, devices):
+            device = devices[0]
+            client = MotorIdentification(session.node, DEVICE_ID)
+            try:
+                await client.start("M1,M5")
+                await wait_state(client, lambda s: s.needs_shaft_free)
+                await client.confirm_shaft_free()
+                await wait_state(client, lambda s: s.step_name == "DONE")
+                # APPLY_IDENTIFICATION: the Hall offset goes with its map, as the drive applies them.
+                device.motor.values["unimoc.observer.hall.map"] = 3
+                written = await client.apply(["hall_offset"])
+                assert written["unimoc.observer.hall.offset"] == pytest.approx(0.52)
+                assert written["unimoc.observer.hall.map"] == 0
+                assert device.motor["unimoc.observer.hall.map"] == 0
+                # A drive of UNIMOC v0.5.0 answers BAD_COMMAND: the registers are written one by one.
+                device.identification.apply_command = False
+                written = await client.apply(["R", "dead_time"])
+                assert written["unimoc.motor.stator.R"] == pytest.approx(0.12)
+                assert device.motor["unimoc.control.dtc.dead_time"] == pytest.approx(4e-7)
+            finally:
+                client.close()
+
+    run(body())

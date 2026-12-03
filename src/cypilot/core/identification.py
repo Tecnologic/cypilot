@@ -26,8 +26,9 @@ M3    flux linkage by a coast-down (I/f spin-up, outputs open)      spins up
 
 The run writes no setting. The operator reviews the results against the
 present settings and applies the ones they approve
-(:meth:`MotorIdentification.apply`): cypilot writes the settings registers,
-since UNIMOC's APPLY_IDENTIFICATION is still reserved, and Store keeps them.
+(:meth:`MotorIdentification.apply`) with APPLY_IDENTIFICATION, one validated
+transaction in the drive (UNIMOC v0.5.1; a v0.5.0 drive gets the settings
+registers written instead); Store keeps them.
 M4 always passes in the drive (it has no mechanical sensor): the operator
 says whether the shaft turned exactly once, and corrects the pole pairs and
 repeats M4 when it did not.
@@ -54,6 +55,8 @@ from cypilot.core.startup import (
     NEEDS,
     PROCEDURE_IDENTIFICATION,
     STATES,
+    STATUS_BAD_COMMAND,
+    STATUS_SUCCESS,
     STATUS_TIMEOUT,
     CommissioningClient,
     StartupState,
@@ -61,6 +64,10 @@ from cypilot.core.startup import (
 
 COMMAND_START = 0x0201
 """START_IDENTIFICATION of ``unimoc.drive.CommissioningStatus.0.1``."""
+COMMAND_APPLY = 0x0205
+"""APPLY_IDENTIFICATION (UNIMOC v0.5.1): the named results into the settings in one validated transaction."""
+APPLY_NAMES = {"hall_offset": "hall", "hall_map": "hall"}
+"""The results whose APPLY_IDENTIFICATION name differs: the drive applies the Hall offset and map together."""
 SHAFT_FREE = "shaft-free"
 
 MEASUREMENTS = {
@@ -383,32 +390,48 @@ class MotorIdentification(CommissioningClient):
         return review(await self.results(), await self.settings())
 
     async def apply(self, names: Iterable[str], *, enable_hall: bool = False) -> dict[str, float]:
-        """Writes the approved results into their settings; the values the drive took.
+        """Applies the approved results to their settings; the values the settings hold then.
 
-        Refused while a procedure runs. A value the drive does not take (its
-        validation answers with the unchanged value) raises with the register.
-        ``enable_hall`` switches the Hall fusion on with the Hall offset.
+        APPLY_IDENTIFICATION does it in one validated transaction (the Hall
+        offset and map go together); a drive of UNIMOC v0.5.0 answers
+        BAD_COMMAND and gets the registers written one by one instead.
+        Refused while a procedure runs, and for a result that has not passed,
+        with the drive's reason. ``enable_hall`` switches the Hall fusion on
+        with the Hall offset.
         """
         if (await self.status()).running:
             raise IdentificationError(f"node {self.node_id}: a commissioning procedure runs; apply after it")
         rows = {row.spec.name: row for row in await self.review()}
         chosen = list(dict.fromkeys(names))
+        if any(name in chosen for name in APPLY_NAMES):  # the drive applies offset and map together
+            chosen += [name for name in APPLY_NAMES if name not in chosen]
         unknown = [name for name in chosen if name not in rows or rows[name].spec.setting is None]
         if unknown:
             raise ValueError(f"no setting for the result(s) {', '.join(unknown)}")
         missing = [name for name in chosen if rows[name].value is None]
         if missing:
             raise IdentificationError(f"not measured: {', '.join(missing)}")
+        if enable_hall and "hall_offset" not in chosen:
+            raise ValueError("switch the Hall fusion on together with the Hall offset")
+        parameter = ",".join(dict.fromkeys(APPLY_NAMES.get(name, name) for name in chosen))
+        status, output = await self._execute(COMMAND_APPLY, parameter)
         written: dict[str, float] = {}
-        for name in chosen:
-            row = rows[name]
-            assert row.spec.setting is not None and row.value is not None
-            written[row.spec.setting] = await self._write(
-                row.spec.setting, row.value, integer=row.spec.integer
-            )
+        if status == STATUS_BAD_COMMAND:  # UNIMOC v0.5.0: no APPLY_IDENTIFICATION yet
+            for name in chosen:
+                row = rows[name]
+                assert row.spec.setting is not None and row.value is not None
+                setting = row.spec.setting
+                written[setting] = await self._write(setting, row.value, integer=row.spec.integer)
+        elif status != STATUS_SUCCESS:
+            raise IdentificationError(f"node {self.node_id} did not apply {parameter}: {output or status}")
+        else:
+            settings = await self.settings()
+            for name in chosen:
+                target = rows[name].spec.setting
+                value = settings.get(target) if target else None
+                if target and value is not None:
+                    written[target] = value
         if enable_hall:
-            if "hall_offset" not in chosen:
-                raise ValueError("switch the Hall fusion on together with the Hall offset")
             written[HALL_ENABLE] = await self._write(HALL_ENABLE, 1, integer=True)
         return written
 

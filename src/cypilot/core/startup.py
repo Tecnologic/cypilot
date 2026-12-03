@@ -412,11 +412,15 @@ class CommissioningClient:
                     self.node_id, lambda state: not state.running, timeout=1.0, since=since
                 )
 
-    async def _command(self, command: int, parameter: str = "", *, refused: str) -> str:
+    async def _execute(self, command: int, parameter: str = "") -> tuple[int, str]:
+        """The status and the output of a command, without judging them."""
         try:
-            status, output = await _call(self._node, self.node_id, command, parameter, self._timeout)
+            return await _call(self._node, self.node_id, command, parameter, self._timeout)
         except TimeoutError as error:
             raise self.error(str(error)) from error
+
+    async def _command(self, command: int, parameter: str = "", *, refused: str) -> str:
+        status, output = await self._execute(command, parameter)
         if status != STATUS_SUCCESS:
             reason = output or f"status {status}"
             raise self.error(f"node {self.node_id} {refused}: {reason}")

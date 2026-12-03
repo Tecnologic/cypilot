@@ -559,9 +559,12 @@ def test_tuning_designs_writes_and_measures_a_step(dsdl: Path) -> None:
                 assert written["written"]["unimoc.control.current.ki_d"] == pytest.approx(240.0)
                 refused = await client.post(f"{url}/step", json=step, headers=OPERATOR)
                 assert refused.status_code == 400 and "enable it first" in refused.json()["detail"]
-                await client.post(f"/api/nodes/{DEVICE_ID}/enable", headers=OPERATOR)
+                enabled = await client.post(f"/api/nodes/{DEVICE_ID}/enable", headers=OPERATOR)
+                assert enabled.status_code == 200, enabled.text
                 assert (await client.post(f"{url}/step", json=step, headers=VIEWER)).status_code == 403
-                result = (await client.post(f"{url}/step", json=step, headers=OPERATOR)).json()
+                response = await client.post(f"{url}/step", json=step, headers=OPERATOR)
+                assert response.status_code == 200, response.text
+                result = response.json()
                 assert result["unit"] == "A" and len(result["t"]) == len(result["response"])
                 assert abs(result["metrics"]["error"]) < 0.1 and result["metrics"]["overshoot"] < 0.05
                 bad = await client.post(

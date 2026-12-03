@@ -514,7 +514,24 @@ class DemoIdentification:
     after CONTINUE ``shaft-free`` (WAITING, needs SHAFT_FREE, once); then
     DONE with the results of :attr:`DemoMotor.TRUE` in ``unimoc.identify.result.*``.
     M4 turns the set pole pairs and always passes, as in the firmware.
+    APPLY_IDENTIFICATION (UNIMOC v0.5.1) writes passed results into the
+    settings; :attr:`apply_command` False answers BAD_COMMAND as v0.5.0 did.
     """
+
+    APPLY: ClassVar[dict[str, tuple[int, tuple[tuple[str, str], ...]]]] = {
+        "R": (1, (("R", "unimoc.motor.stator.R"),)),
+        "dead_time": (1, (("dead_time", "unimoc.control.dtc.dead_time"),)),
+        "L_d": (3, (("L_d", "unimoc.motor.pmsm.L_d"),)),
+        "L_q": (3, (("L_q", "unimoc.motor.pmsm.L_q"),)),
+        "L": (3, (("L", "unimoc.motor.stator.L"),)),
+        "flux_pm": (6, (("flux_pm", "unimoc.motor.pmsm.flux_pm"),)),
+        "hall": (
+            7,
+            (("hall_offset", "unimoc.observer.hall.offset"), ("hall_map", "unimoc.observer.hall.map")),
+        ),
+    }
+    """APPLY_IDENTIFICATION names: the step that must have passed, the results and their settings."""
+    apply_command = True
 
     ORDER = (("M1", (1,)), ("M2", (2, 3)), ("M5", (7,)), ("M4", (8,)), ("M3", (6,)))
     ROTATING_STEPS = (6, 7, 8)
@@ -582,7 +599,28 @@ class DemoIdentification:
             self.waiting_shaft = False
             self.since = time.monotonic()
             return Status.STATUS_SUCCESS, ""
+        if command == 0x0205 and self.apply_command:
+            return self._apply(parameter)
         return Status.STATUS_BAD_COMMAND, "not implemented"
+
+    def _apply(self, parameter: str) -> tuple[int, str]:
+        Status = uavcan.node.ExecuteCommand_1.Response
+        names = [part.strip() for part in parameter.split(",") if part.strip()]
+        if any(name not in self.APPLY for name in names):
+            return Status.STATUS_BAD_PARAMETER, "expected R,dead_time,L_d,L_q,L,flux_pm,hall"
+        if self.running:
+            return Status.STATUS_BAD_STATE, "a procedure runs"
+        passed = [name for name, (step, _) in self.APPLY.items() if self.passed >> step & 1]
+        names = names or passed
+        if not names:
+            return Status.STATUS_BAD_STATE, "no passed result to apply"
+        for name in names:
+            if name not in passed:
+                return Status.STATUS_BAD_STATE, f"{name}: not passed"
+        for name in names:
+            for result, setting in self.APPLY[name][1]:
+                self._motor.values[setting] = float(self.results[result])
+        return Status.STATUS_SUCCESS, "applied: STORE keeps them"
 
     def abort(self, fault: int = DemoStartup.FAULT_ABORTED) -> None:
         if self.running:
@@ -912,7 +950,9 @@ class DemoDevice:
             if command == DemoStartup.ABORT:
                 self.identification.abort()
                 status, output = self.startup.command(command, parameter)
-            elif command == 0x0201 or (command == DemoStartup.CONTINUE and self.identification.running):
+            elif command in (0x0201, 0x0205) or (
+                command == DemoStartup.CONTINUE and self.identification.running
+            ):
                 status, output = self.identification.command(command, parameter)
                 if command == 0x0201 and status == Status.STATUS_SUCCESS:
                     self._identification_last = True
