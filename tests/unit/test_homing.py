@@ -57,11 +57,15 @@ def test_a_homing_run_to_done_and_its_refusals(dsdl: Path) -> None:
                 done = await watch.wait(DEVICE_ID, lambda state: not state.running)
                 assert done.name == "done" and watch.latest(DEVICE_ID) == done
 
-                # A disengage ends a run.
+                # A disengage ends a run. The DONE of the run before is repeated at 0.5 Hz and may
+                # still come in after the start: wait for this run's search, then for the end after it.
                 devices[0].homing_time = 30.0
                 await start_homing(session.node, DEVICE_ID, target.homing, watch)
+                await watch.wait(DEVICE_ID, lambda state: state.running)
+                since = time.monotonic()
                 devices[0].engaged = False
-                assert (await watch.wait(DEVICE_ID, lambda state: not state.running)).name == "fault"
+                ended = await watch.wait(DEVICE_ID, lambda state: not state.running, since=since)
+                assert ended.name == "fault"
             finally:
                 watch.close()
 
