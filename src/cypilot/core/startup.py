@@ -482,9 +482,16 @@ class StartupAid(CommissioningClient):
                 await self._command(
                     COMMAND_SET_READING, f"{name}={float(value):g}", refused="refused the reading"
                 )
-        since = time.monotonic()  # after the answers: a status sent before them still needs the reading
+        given = {name for name, value in (("current", current), ("vdc", vdc)) if value is not None}
+
+        def taken(state: StartupState) -> bool:
+            # A status published before the drive took the reading can arrive after its answer
+            # (a slow host): it still needs the reading, the first one after it does not.
+            return state.needs not in given
+
+        since = time.monotonic()
         with contextlib.suppress(StartupError):
-            state = await self._watch.wait(self.node_id, timeout=0.6, since=since)  # 2 Hz in a run
+            state = await self._watch.wait(self.node_id, taken, timeout=1.2, since=since)  # 2 Hz in a run
             return state.idle_for(PROCEDURE_STARTUP_AID)
         return await self.state()
 
