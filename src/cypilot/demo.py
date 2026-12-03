@@ -71,6 +71,8 @@ HOMING_SUBJECT = 204
 RESET_TIMING, START_HOMING = 0x0300, 0x0400
 HOMING_IDLE, HOMING_SEARCHING, HOMING_DONE, HOMING_FAULT = 0, 1, 3, 4
 ENGAGED = 3
+MAX_BATCH = 0.05
+"""Seconds of control cycles the demo runs at most in one batch; it drops what it falls behind beyond."""
 
 IDLE, CONFIGURED, ARMED, TRIGGERED, COMPLETE = range(5)
 RISING, FALLING, HYSTERESIS, IMMEDIATE = range(4)
@@ -844,11 +846,17 @@ class DemoDevice:
         self.node.close()
 
     async def _sampling(self) -> None:
-        """Advances the virtual tick in real time (in batches, like an interrupt that catches up)."""
+        """Advances the virtual tick in real time (in batches, like an interrupt that catches up).
+
+        A batch catches up at most :data:`MAX_BATCH` seconds: on a host too slow for the cycle
+        (a loaded CI runner) the demo drops the rest instead of falling ever further behind,
+        which would starve the event loop and with it every service of the bus.
+        """
         last = time.monotonic()
         while True:
             await asyncio.sleep(0.005)
             now = time.monotonic()
+            last = max(last, now - MAX_BATCH)
             ticks = int((now - last) / self._tick_period_s)
             for index in range(ticks):
                 self.t += self._tick_period_s

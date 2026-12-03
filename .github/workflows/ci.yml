@@ -27,6 +27,7 @@ jobs:
         os: [ubuntu-24.04, windows-latest]
         python: ["3.11", "3.13"]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30  # a hang fails the job instead of blocking it for six hours
     env:
       # The DSDL download asks the GitHub API for the cymon-lib commit of the UNIMOC release.
       GITHUB_TOKEN: ${{ github.token }}
