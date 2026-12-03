@@ -421,6 +421,7 @@ class DemoMotor:
         self.i_d_ref = self.i_q_ref = self.i_d = self.i_q = self.omega = 0.0
         self._int_d = self._int_q = self._int_speed = 0.0
         self._applied: dict[str, float] = {}
+        self._pending: list[tuple[float, str, tuple[float, ...]]] = []
 
     def _get(self, name: str, kind: str) -> Value:
         if kind == "natural8":
@@ -496,13 +497,23 @@ class DemoMotor:
         torque = 1.5 * true["pole_pairs"] * true["flux_pm"] * self.i_q
         self.omega += (torque - self.FRICTION * self.omega) / true["J"] * dt
 
-    def on_current(self, i_d: float, i_q: float) -> None:
-        self.mode, self.setpoint_d, self.setpoint_q = "current", i_d, i_q
+    def on_current(self, i_d: float, i_q: float, at: float = 0.0) -> None:
+        """A current setpoint received at the monotonic time ``at``: it acts from the cycle of that time."""
+        self._pending.append((at, "current", (i_d, i_q)))
 
-    def on_speed(self, speed: float) -> None:
-        if self.mode != "speed":
-            self._int_speed = 0.0
-        self.mode, self.setpoint_speed = "speed", speed
+    def on_speed(self, speed: float, at: float = 0.0) -> None:
+        self._pending.append((at, "speed", (speed,)))
+
+    def receive(self, until: float) -> None:
+        """Takes the setpoints received up to ``until``: the cycles run in batches, setpoints act in time."""
+        while self._pending and self._pending[0][0] <= until:
+            _, mode, values = self._pending.pop(0)
+            if mode == "current":
+                self.mode, (self.setpoint_d, self.setpoint_q) = "current", values
+            else:
+                if self.mode != "speed":
+                    self._int_speed = 0.0
+                self.mode, self.setpoint_speed = "speed", values[0]
 
 
 class DemoIdentification:
@@ -839,11 +850,12 @@ class DemoDevice:
             await asyncio.sleep(0.005)
             now = time.monotonic()
             ticks = int((now - last) / self._tick_period_s)
-            last += ticks * self._tick_period_s
-            for _ in range(ticks):
+            for index in range(ticks):
                 self.t += self._tick_period_s
+                self.motor.receive(last + (index + 1) * self._tick_period_s)
                 self.motor.tick(self._tick_period_s, self.engaged)
                 self.capture.tick()
+            last += ticks * self._tick_period_s
             if self.capture.trigger_event is not None:
                 await self._publish_trigger()
 
@@ -966,10 +978,10 @@ class DemoDevice:
         return Status(status=Status.STATUS_BAD_COMMAND)
 
     async def _on_current_setpoint(self, msg: Any, _: Any) -> None:
-        self.motor.on_current(float(msg.i_d), float(msg.i_q))
+        self.motor.on_current(float(msg.i_d), float(msg.i_q), time.monotonic())
 
     async def _on_speed_setpoint(self, msg: Any, _: Any) -> None:
-        self.motor.on_speed(float(msg.radian_per_second))
+        self.motor.on_speed(float(msg.radian_per_second), time.monotonic())
 
     async def _on_variables(self, request: Any, _: Any) -> Any:
         if request.index < len(self.capture.variables):

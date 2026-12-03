@@ -74,6 +74,8 @@ CURRENT_SAMPLES = 200
 SPEED_SAMPLES = 250
 SETTLE = 0.3
 """Seconds the setpoint before the step holds before the capture is armed."""
+SETTLE_TIMEOUT = 3.0
+"""Seconds a current reference may take to reach the setpoint before the step (a late or lost transfer)."""
 SPEED_DURATION = 1.0
 SETTLING_BAND = 0.02
 
@@ -363,8 +365,21 @@ async def step_test(
     controller.drop_other_setpoints(target, mode)  # the drive follows the setpoint it received last
     controller.set_setpoint(target, mode, setpoint(offset))
     await asyncio.sleep(SETTLE)
+    if loop != "speed":
+        # The trigger needs the edge: a reference still at the last step (a setpoint transfer that
+        # came late or got lost) would never cross the level. Check it before arming.
+        await _reference_at(
+            scope,
+            node_id,
+            request.trigger_source,
+            offset,
+            request.sample_period_us,
+            tolerance=abs(amplitude) / 20,
+        )
     try:
-        await scope.start_capture(node_id, request)
+        period_us = await scope.start_capture(node_id, request)
+        # cymon triggers only once its pre-trigger samples are recorded: a step before that is missed.
+        await asyncio.sleep(max(0.02, 2 * request.pretrigger_samples * period_us * 1e-6))
         controller.set_setpoint(target, mode, setpoint(offset + amplitude))
         try:
             capture = await scope.finish_capture(node_id, request.timeout_s)
@@ -389,6 +404,30 @@ async def step_test(
     before = response[: max(1, capture.pretrigger_samples)]
     metrics = step_metrics(capture.t, response, sum(before) / len(before), offset + amplitude)
     return StepResult(node_id, loop, "A", capture.t, reference, response, metrics)
+
+
+async def _reference_at(
+    scope: ScopeClient, node_id: int, variable: int, value: float, period_us: float, *, tolerance: float
+) -> None:
+    """Waits until a short capture shows ``variable`` at ``value`` (the drive took the setpoint)."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + SETTLE_TIMEOUT
+    request = CaptureRequest([variable], period_us, 16, 0, "immediate", timeout_s=2.0)
+    last: float | None = None
+    while True:
+        try:
+            capture = await scope.capture(node_id, request)
+        except ScopeError as error:
+            raise TuningError(f"the reference before the step could not be read: {error}") from error
+        last = capture.channels[0][-1]
+        if abs(last - value) <= tolerance:
+            return
+        if loop.time() > deadline:
+            raise TuningError(
+                f"node {node_id} did not take the setpoint before the step within {SETTLE_TIMEOUT:g} s "
+                f"(reference {last:g}, setpoint {value:g})"
+            )
+        await asyncio.sleep(0.05)
 
 
 def _samples(buffer: dict[str, Any], channels: int, wanted: int) -> int:
