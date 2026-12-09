@@ -277,7 +277,11 @@ cypilot-ctl -i slcan:/dev/pts/N nodes
 ```sh
 pytest                     # unit and browser tests, and the simulation tests on Linux
 pytest tests/unit          # no simulation, no browser
+pytest -n auto --dist loadfile   # in parallel by file, as CI (after one run has filled the cache)
 ```
+
+A test that hangs fails after 300 s (CI: 120 s) with the stacks of all threads
+(`pytest-timeout`).
 
 The simulation tests use `CYPILOT_SIM_EXE` or download the `native_sim`
 binary of the pinned UNIMOC release (checked against its `SHA256SUMS`). The
